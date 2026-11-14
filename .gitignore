@@ -39,3 +39,6 @@ dist/*
 
 !dist/GoStar-0.6.2.zip
 !dist/GoStar-0.6.2.nbm
+
+!dist/GoStar-0.6.3.zip
+!dist/GoStar-0.6.3.nbm

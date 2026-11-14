@@ -13,7 +13,7 @@ import star.vis.*;
 /** Version-checked lifecycle operations. IDs always resolve in the pinned simulation.
  * Factories are typed; report factory choices come from STAR's current manager, not arbitrary Java. */
 final class ExtendedActions {
-    static final Set<String> TYPES=Set.of("create_boundary","set_boundary_type","create_mesh_control","set_control_enabled","configure_surface_prisms",
+    static final Set<String> TYPES=Set.of("cleanup_empty_boundaries","create_boundary","set_boundary_type","create_mesh_control","set_control_enabled","configure_surface_prisms",
         "limit_prisms_to_surfaces","configure_surface_size","configure_volume_size","set_object_selection",
         "create_physics_continuum","create_report","set_report_field","create_report_monitor",
         "create_field_function","create_global_parameter","create_plane_section","create_scene");
@@ -75,6 +75,11 @@ final class ExtendedActions {
     void validate(Map<?,?> a,ClientServerObject o,String goal)throws Exception{
         String t=a.get("type").toString();
         switch(t){
+        case "cleanup_empty_boundaries":
+            require(o instanceof Region,"cleanup_empty_boundaries需要明确的区域");
+            require(EmptyBoundaryCleanup.requested(goal),"清理已有空边界需要当前请求明确授权");
+            require(!Boolean.TRUE.equals(a.get("force")),"空边界清理不支持强制删除");
+            require(!a.containsKey("detach_display_references")||a.get("detach_display_references") instanceof Boolean,"detach_display_references须为布尔值");break;
         case "create_boundary":
             require(o instanceof Region,"create_boundary需要区域");Region region=(Region)o;String boundaryName=name(a);boundaryClass(a.get("boundary_type"));List<ClientServerObject> requested=select(a,"selection_ids");Boundary candidate=namedBoundary(region,boundaryName);
             if(candidate!=null)validateBoundaryReuse(candidate,requested,a.get("boundary_type"));
@@ -130,6 +135,7 @@ final class ExtendedActions {
     Map<String,Object> execute(Map<?,?> a,ClientServerObject o)throws Exception{
         String t=a.get("type").toString();Map<String,Object> out=new LinkedHashMap<>();ClientServerObject made=null;
         switch(t){
+        case "cleanup_empty_boundaries":return EmptyBoundaryCleanup.execute(sim,(Region)o,null,Set.of(),!Boolean.FALSE.equals(a.get("detach_display_references")));
         case "create_boundary":{
             Region region=(Region)o;List<ClientServerObject> selected=select(a,"selection_ids");Boundary b=namedBoundary(region,name(a));boolean reused=b!=null;
             List<String> beforeSelection=reused?ids(b.getPartSurfaceGroup().getObjects()):List.of();Map<String,Object> before=new LinkedHashMap<>();before.put("existed",reused);before.put("selection_ids",beforeSelection);if(reused){validateBoundaryReuse(b,selected,a.get("boundary_type"));before.put("boundary_id",b.getObjectKeyAsString());before.put("boundary_type",b.getBoundaryType().getClass().getName());}
@@ -210,7 +216,7 @@ final class ExtendedActions {
         else if(o instanceof Displayer)((Displayer)o).getScene().getDisplayerManager().deleteDisplayer((Displayer)o);
         else throw new IOException("不可删除此类型");flush();
     }
-    static String contract(){return "\ncreate_boundary: id=Region,name,selection_ids=[该区域几何部件的PartSurface],boundary_type=velocity_inlet/pressure_outlet/symmetry/wall/freestream；将这些面从原边界移动到新边界，不删除区域/网格/布尔，其他面保留。若同一区域已有同名、空、静态、非受管理且同类型边界则复用，仅添加给定面并保留已有物理参数；已有完全相同选面和类型时幂等跳过。同名非空不同选面、类型不一致、查询或接口边界拒绝，不隐式丢面/重置参数/切换类型。set_boundary_type: id=Boundary,boundary_type同上；改变类型后重读新参数目录。拆面后可保留原边界中的一个面，逐个把其余面分到新边界；不能把既有引用视为必须删除重建的理由。\n扩展动作，仍每阶段1项，使用实际ID和expected_state；创建后重读，不猜ID。"
+    static String contract(){return "cleanup_empty_boundaries: id=明确Region ID；当前用户要求清理/删除空边界时使用，不需重建区域或网格。可选detach_display_references布尔值默认true：仅移除PartDisplayer静态选择中对已确认零面的空边界引用，保留显示器和全部其他选择；false时保留这些被引用空边界。只删除几何选面为空、所有现有体网格表示中面数为零、无接口/查询/管理/消费者引用的边界。返回removed与kept_empty逐项原因，保留有效边界及其类型/选面、单元数和迭代数；不运行网格或求解，不支持force。"+ "\ncreate_boundary: id=Region,name,selection_ids=[该区域几何部件的PartSurface],boundary_type=velocity_inlet/pressure_outlet/symmetry/wall/freestream；将这些面从原边界移动到新边界，不删除区域/网格/布尔，其他面保留。若同一区域已有同名、空、静态、非受管理且同类型边界则复用，仅添加给定面并保留已有物理参数；已有完全相同选面和类型时幂等跳过。同名非空不同选面、类型不一致、查询或接口边界拒绝，不隐式丢面/重置参数/切换类型。set_boundary_type: id=Boundary,boundary_type同上；改变类型后重读新参数目录。拆面后可保留原边界中的一个面，逐个把其余面分到新边界；不能把既有引用视为必须删除重建的理由。\n扩展动作，仍每阶段1项，使用实际ID和expected_state；创建后重读，不猜ID。"
         +"create_mesh_control: id=AutoMeshOperation,name,control_type=surface/volume/part,selection_ids；surface必须是此操作实际输入的PartSurface，volume/part为GeometryPart。"
         +"limit_prisms_to_surfaces: id=AutoMeshOperation,name,selection_ids=[当前输入的目标PartSurface]；用于只对机翼等指定面加层，目标面继承默认，其余输入面建立禁用控制，已有冲突控制须先inspect并修改/停用。此动作不设置首层数值、不划网格；先用configure_prism_layers设默认值，再限定范围。"
         +"configure_surface_prisms: id=SurfaceCustomMeshControl,mode=parent/disable/custom；custom另含layers,first_layer_m,growth_ratio，与默认接口同义，需网格器已采用几何增长/WALL_THICKNESS模式。可修改和恢复父级默认，不需要重建整个网格。"

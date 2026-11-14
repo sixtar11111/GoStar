@@ -362,10 +362,14 @@ final class ExternalAeroWorkflow {
             checkpoint(state);out.put("stage","regions_boundaries");
             if(p.region==null){Set<String> before=ids(s.getRegionManager().getRegions());s.getRegionManager().newRegionsFromParts(List.of(fluid),"OneRegion",null,"OneBoundaryPerPartSurface",null,RegionManager.CreateInterfaceMode.BOUNDARY);flush(s);List<Region> added=new ArrayList<>();for(Region region:s.getRegionManager().getRegions())if(!before.contains(region.getObjectKeyAsString()))added.add(region);if(added.size()!=1)throw new IOException("创建流体区域后未读到唯一新增区域，未选择或覆盖已有区域");p.region=added.get(0);p.createdRegion=true;p.region.setPresentationName(p.prefix+"_Fluid");if(p.preservedPhysics!=null){p.region.setPhysicsContinuum(p.preservedPhysics);flush(s);}if(p.recreateRegion){Map<String,Object> proof=(Map<String,Object>)out.get("region_recreation");String newId=p.region.getObjectKeyAsString();if(newId.equals(proof.get("deleted_id")))throw new IOException("新旧Region ID相同，未确认真实重建");proof.put("created_region_id",newId);if(p.preservedPhysics!=null)proof.put("preserved_continuum_id",p.preservedPhysics.getObjectKeyAsString());}}
             else {p.region.getPartGroup().setObjects(List.of(fluid));flush(s);}
+            Set<String> generatedBoundaryIds=new LinkedHashSet<>();
+            Set<String> generatedNames=new HashSet<>();for(PartSurface face:fluid.getPartSurfaces())generatedNames.add(face.getQualifiedName());
+            for(Boundary b:p.region.getBoundaryManager().getBoundaries())if(p.createdRegion||generatedNames.contains(b.getPresentationName()))generatedBoundaryIds.add(b.getObjectKeyAsString());
             Map<String,Boundary> boundaries=bindRoles(s,p.region,roles,p.prefix);
             for(Map.Entry<String,Boundary> b:boundaries.entrySet())changes.add("边界“"+b.getValue().getPresentationName()+"”："+b.getValue().getBoundaryType().getPresentationName()+"，实际表面 "+b.getValue().getPartSurfaceGroup().getObjects().stream().map(PartSurface::getQualifiedName).toList()+"。");
             steps.add(Map.of("step","geometry_boundaries","actual",boundaryReceipt(boundaries)));
             if(p.recreateRegion)rebindRecreatedRegionReferences(s,(Map<String,Object>)out.get("region_recreation"),p.region);
+            cleanupBoundaries(s,p.region,generatedBoundaryIds,ids(boundaries.values()),out,steps,changes,"after_boundary_assignment");
             checkpoint(state);
             out.put("stage","physics_profile");PhysicsContinuum physics=p.region.getPhysicsContinuum();boolean shared=false;if(physics!=null)for(Region region:s.getRegionManager().getRegions())if(region!=p.region&&Objects.equals(region.getPhysicsContinuum(),physics))shared=true;
             if(shared&&!p.createdRegion)throw new IOException("执行期间目标连续体被其他区域共享，未继续写入物理模型或工况");
@@ -401,6 +405,7 @@ final class ExternalAeroWorkflow {
             flush(s);checkpoint(state);
             boolean meshed=Boolean.TRUE.equals(a.get("execute_mesh"));
             if(meshed){out.put("stage","execute_mesh");state.running=p.mesh;try{p.mesh.execute();flush(s);}finally{state.running=null;}if(p.mesh.isDirty())throw new IOException("原生网格执行后仍过期，未确认完成");awaitVolumeReadback(s,state);out.put("quality_snapshot",MeshQualitySnapshot.inspect(s,p.full?null:p.sym,p.full?null:p.plane));changes.add("已在全部几何/边界/物理/数值设置后执行一次网格；质量及真实对称面位置见独立读数。");}
+            if(meshed)cleanupBoundaries(s,p.region,generatedBoundaryIds,ids(boundaries.values()),out,steps,changes,"after_meshing");
             int after=s.getSimulationIterator().getCurrentIteration();if(after!=iteration)throw new IOException("外流场设置流程意外改变求解迭代数");
             out.put("prism_enabled",p.mesh.hasPrismMesher());out.put("prism_settings",p.mesh.hasPrismMesher()?actualPrisms(p.mesh):Map.of("enabled",false));
             out.put("stage","complete");out.put("workflow","prepare_external_aero");out.put("mode",p.mode);out.put("steps",steps);out.put("changes",changes);out.put("assumptions",p.assumptions);out.put("recommendation",p.recommendation);out.put("domain_mode",p.full?"full":"half");out.put("body_id",p.body.getObjectKeyAsString());out.put("domain_id",p.block.getObjectKeyAsString());out.put("boolean_id",p.subtract.getObjectKeyAsString());out.put("fluid_id",fluid.getObjectKeyAsString());out.put("region_id",p.region.getObjectKeyAsString());out.put("mesh_id",p.mesh.getObjectKeyAsString());out.put("operation",p.mesh.getPresentationName());out.put("meshing_executed",meshed);out.put("mesh_validity",Map.of("current_geometry_meshed",meshed&&!p.mesh.isDirty(),"requires_regeneration",!meshed||p.mesh.isDirty(),"previous_volume_representation_is_not_acceptance",true));out.put("iteration_after",after);out.put("reference_length_m",p.L);out.put("domain_scale_m",p.D);out.put("domain_bounds_m",Map.of("min_m",vector(p.lo),"max_m",vector(p.hi)));out.put("readiness",CaseReadiness.inspect(s,"完整气动计算工况，物理模型采用定常"+(Boolean.TRUE.equals(PhysicsProfiles.describe(p.region).get("sa_equation_enabled"))?"SA":"SST")+(p.scheme.equals("velocity_pressure")?"，速度入口和压力出口":"")+(p.full?"":"，对称面"),Set.of(p.region.getObjectKeyAsString())));out.put("validation","原生顺序配置和读回完成；未运行CFD。网格执行状态与质量分开，实际y+和数值精度仍须求解验证。");try{out.put("completion_snapshot",completionSnapshot(s,out));}catch(Exception observation){out.put("completion_evidence_capture_error",observation.getMessage()==null?observation.getClass().getSimpleName():observation.getMessage());}
@@ -412,6 +417,14 @@ final class ExternalAeroWorkflow {
             try{if(p.block!=null)partial.put("domain_id",p.block.getObjectKeyAsString());if(p.subtract!=null){partial.put("boolean_id",p.subtract.getObjectKeyAsString());partial.put("boolean",MeshingProfiles.describe(p.subtract));}if(p.mesh!=null){partial.put("mesh_id",p.mesh.getObjectKeyAsString());partial.put("mesh",MeshingProfiles.describe(p.mesh));}if(p.region!=null){partial.put("region_id",p.region.getObjectKeyAsString());if(p.region.getPhysicsContinuum()!=null)partial.put("physics",PhysicsProfiles.describe(p.region.getPhysicsContinuum()));}}catch(Exception readFailure){partial.put("readback_error",readFailure.getMessage()==null?readFailure.getClass().getName():readFailure.getMessage());}
             out.put("partial_actual_readback",partial);throw new WorkflowException("外流场流程未完成（阶段："+out.get("stage")+"）："+out.get("failure_reason"),failure,out);
         }finally{ACTIVE.remove(s);}
+    }
+
+    private static void cleanupBoundaries(Simulation s,Region region,Set<String> candidates,Set<String> protectedIds,Map<String,Object> out,List<Map<String,Object>> steps,List<String> changes,String stage)throws IOException {
+        Map<String,Object> pass=EmptyBoundaryCleanup.execute(s,region,candidates,protectedIds);
+        steps.add(Map.of("step","empty_boundary_cleanup","stage",stage,"actual",pass));
+        List<Object> removed=new ArrayList<>();Object previous=out.get("boundary_cleanup");if(previous instanceof Map)removed.addAll((List<?>)((Map<?,?>)previous).get("removed"));removed.addAll((List<?>)pass.get("removed"));
+        Map<String,Object> combined=new LinkedHashMap<>(pass);combined.put("removed",removed);combined.put("removed_count",removed.size());out.put("boundary_cleanup",combined);
+        for(Object raw:(List<?>)pass.get("removed"))changes.add("清理空边界“"+((Map<?,?>)raw).get("name")+"”：无几何表面、无网格面且无依赖；现有有效边界保持。");
     }
 
     /** GUI mesh notifications arrive on a separate stream after the synchronous mesh response.

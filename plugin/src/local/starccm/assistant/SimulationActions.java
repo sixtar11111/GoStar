@@ -75,7 +75,7 @@ final class SimulationActions {
         if(o instanceof AutoMeshOperation)actions.addAll(Set.of("execute_mesh","set_part_selection","set_prism_mesher","configure_prism_layers","configure_mesh_defaults","create_mesh_control","limit_prisms_to_surfaces"));
         if(o instanceof SubtractPartsOperation)actions.addAll(Set.of("execute_boolean","set_part_selection","configure_boolean"));
         if(o instanceof Boundary)actions.addAll(Set.of("set_boundary_type","set_part_selection"));
-        if(o instanceof Region)actions.addAll(Set.of("create_boundary","configure_external_physics","configure_physics_profile","configure_flow_conditions"));
+        if(o instanceof Region)actions.addAll(Set.of("cleanup_empty_boundaries","create_boundary","configure_external_physics","configure_physics_profile","configure_flow_conditions"));
         if(o instanceof PhysicsContinuum)actions.addAll(Set.of("configure_external_physics","configure_physics_profile","configure_flow_conditions"));
         if(o instanceof CustomMeshControl){actions.addAll(Set.of("set_object_selection","set_control_enabled"));if(o instanceof SurfaceCustomMeshControl)actions.addAll(Set.of("configure_surface_size","configure_surface_prisms"));if(o instanceof VolumeCustomMeshControl)actions.add("configure_volume_size");}
         if(ExtendedActions.partGroup(o)!=null)actions.add("set_object_selection");

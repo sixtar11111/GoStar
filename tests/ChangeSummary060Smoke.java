@@ -28,6 +28,9 @@ public final class ChangeSummary060Smoke {
         check(generic.contains("最大步数")&&generic.contains("111 → 222"),"generic before/after target missing");
         check(generic.contains("Value")||generic.contains("数值"),"generic changed property name missing: "+generic);
         check(!generic.contains("setValue(")&&!generic.contains("getValue(")&&!generic.contains("arguments")&&!generic.contains("expected_state"),"generic chat leaked protocol/method code");
+        String cleanup=ChangeSummary.item(row("cleanup_empty_boundaries",Map.of(),Map.of("removed",List.of(Map.of("id","private:empty","name","旧外域空边界")),"kept_empty",List.of(Map.of("id","private:referenced","name","被引用边界","reasons",List.of("reference"))))));
+        check(cleanup.contains("1 个")&&cleanup.contains("旧外域空边界")&&cleanup.contains("保留 1 个"),"cleanup summary omits actual deletion/protection");
+        check(!cleanup.contains("private:")&&!cleanup.contains("expected_state"),"cleanup summary exposes protocol identifiers");
         String result="PASS ChangeSummary060Smoke "+checks+" checks; pure receipt formatting only.\n";if(args.length>0){Path output=Path.of(args[0]);Files.createDirectories(output);Files.writeString(output.resolve("result.txt"),result);}System.out.print(result);
     }
 }

@@ -4,7 +4,7 @@
 
 **在 STAR-CCM+ 内，用自然语言完成仿真配置。**
 
-![Version](https://img.shields.io/badge/version-0.6.2-147D92)
+![Version](https://img.shields.io/badge/version-0.6.3-147D92)
 ![STAR](https://img.shields.io/badge/STAR--CCM%2B-2406-005F73)
 ![Java](https://img.shields.io/badge/Java-21-617078)
 
@@ -17,16 +17,16 @@ GoStar 将大模型接入 STAR 窗口，读取当前 SIM，执行配置修改，
 ## 功能
 
 - **几何与网格**：CAD 导入与修复、流体域、布尔操作、局部加密、棱柱层和网格生成。
-- **物理与求解**：区域与边界配置、来流工况、SA／SST 湍流模型和指定步数求解。
+- **物理与求解**：区域与边界配置、空边界清理、来流工况、SA／SST 湍流模型和指定步数求解。
 - **报告与后处理**：力、力矩及系数报告，监视器、历史图、场函数、截面和场景。
 - **Java API**：检索本机文档、查询运行时方法、读取和修改对象属性。
 
-内置 **50 个执行入口、21 个查询入口**。每次修改均经过参数检查、实际读回和保存，对话中列出修改结果，详情记录完整参数和恢复文件。
+内置 **51 个执行入口、21 个查询入口**。每次修改均经过参数检查、实际读回和保存，对话中列出修改结果，详情记录完整参数和恢复文件。
 
 ## 安装
 
-1. 下载并解压 `dist/GoStar-0.6.2.zip`。
-2. 在 STAR 中打开 **工具 → 插件 → 已下载 → 添加插件**，选择 `plugin/GoStar-0.6.2.nbm`，安装后重启。
+1. 下载并解压 `dist/GoStar-0.6.3.zip`。
+2. 在 STAR 中打开 **工具 → 插件 → 已下载 → 添加插件**，选择 `plugin/GoStar-0.6.3.nbm`，安装后重启。
 3. 打开 SIM，从 **工具 → GoStar** 连接目标仿真。
 4. 在**设置**中填写服务商、API 地址、模型 ID 和密钥。
 5. 选择**自动执行**或**审阅模式**，输入操作要求。
@@ -51,4 +51,4 @@ python3 packaging/build_distributions.py
 python3 -m unittest discover -s tests -p 'test_gostar_release.py'
 ```
 
-[测试结果](docs/VALIDATION_062.md) · [安全检查](docs/SECURITY_REVIEW_062.md)
+[测试结果](docs/VALIDATION_063.md) · [安全检查](docs/SECURITY_REVIEW_062.md)

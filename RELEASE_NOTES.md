@@ -1,3 +1,15 @@
+# GoStar 0.6.3
+
+- Remove unused automatically generated boundaries after external-flow setup and repair.
+- Add `cleanup_empty_boundaries` for existing simulations, without remeshing or solving.
+- Remove zero-face boundary entries from static display selections during explicit cleanup; retain the display and all other selected objects.
+- Retain boundaries with actual mesh faces, report references, interfaces or dynamic queries; report the reason for each retained item.
+- Verify surviving boundary assignments, mesh counts and iteration counts after cleanup.
+
+中文：修复外流场创建和重建后遗留空边界的问题；新增已有 SIM 的空边界清理操作，保留有效边界和计算设置。
+
+[Test results](docs/VALIDATION_063.md)
+
 # GoStar 0.6.2
 
 - Load executable help only from the configured library directory.

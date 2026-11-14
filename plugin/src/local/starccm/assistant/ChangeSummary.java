@@ -53,6 +53,7 @@ final class ChangeSummary {
   case "configure_volume_size":return "体控制“"+target+"”：单元尺寸 "+fmt(a.get("size_m"))+" m。";
   case "set_control_enabled":return "局部控制“"+target+"”："+on(a.get("enabled"))+"。";
   case "set_object_selection":case "set_part_selection":return "“"+target+"”的作用对象改为："+selections(r)+"。";
+  case "cleanup_empty_boundaries":return cleanupSummary(actual);
   case "create_boundary":return (Boolean.TRUE.equals(actual.get("reused_existing"))?"复用现有空边界“":"创建边界“")+n+"”："+type(a.get("boundary_type"))+"，表面："+selections(r)+(Boolean.TRUE.equals(actual.get("reused_existing"))?"；已有边界参数保留。":"。");
   case "set_boundary_type":return "边界“"+target+"”改为"+type(a.get("boundary_type"))+"。";
   case "create_physics_continuum":return "创建物理连续体“"+n+"”。";
@@ -68,6 +69,11 @@ final class ChangeSummary {
   default:
    return path(String.valueOf(r.get("parameter")))+"："+choice(r,r.get("before"))+" → "+choice(r,r.get("actual"))+(String.valueOf(r.getOrDefault("unit","")).isBlank()?"":" "+r.get("unit"))+"。";
   }
+ }
+ static String cleanupSummary(Map<?,?> actual){
+  List<String> names=new ArrayList<>();for(Object raw:list(actual.get("removed")))names.add(String.valueOf(map(raw).get("name")));
+  Set<String> displays=new LinkedHashSet<>();for(Object raw:list(actual.get("reference_updates")))displays.add(String.valueOf(map(raw).get("displayer_name")));
+  int kept=size(actual.get("kept_empty"));return "清理空边界 "+names.size()+" 个"+(names.isEmpty()?"":"："+String.join("、",names))+"。"+(kept>0?"保留 "+kept+" 个仍有网格面、引用或受管理的空条目，原因见详情。":"")+(displays.isEmpty()?"":"同步清理显示器 "+String.join("、",displays)+" 中对这些空边界的选择，其他选面保留。")+"有效边界、体网格及迭代数保持。";
  }
  static String aerodynamicSummary(Map<?,?> requested,Map<?,?> receipt){
   Map<?,?> actual=map(receipt.get("report"));if(actual.isEmpty())actual=map(receipt.get("actual"));

@@ -1,6 +1,6 @@
 # GoStar plugin
 
-Install **GoStar-0.6.2.nbm** with STAR Tools → Plugins → Downloaded, restart, and open Tools → GoStar.
+Install **GoStar-0.6.3.nbm** with STAR Tools → Plugins → Downloaded, restart, and open Tools → GoStar.
 
 - [Installation](../docs/INSTALL.md)
 - [Aerodynamic reports](../docs/REPORTS.md)
