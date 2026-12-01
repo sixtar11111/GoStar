@@ -1,12 +1,14 @@
 # GoStar
 
-Use chat inside STAR-CCM+ to edit the active SIM, generate a mesh, run the solver and export results. [简体中文](README.zh-CN.md) · [Illustrated guide (Chinese PDF)](docs/GoStar-0.6.15-User-Guide.zh-CN.pdf)
+Use chat inside STAR-CCM+ to edit the active SIM, generate a mesh, run the solver and export results. [Simplified Chinese](README.zh-CN.md) · [Illustrated guide (Chinese PDF)](docs/GoStar-0.6.15-User-Guide.zh-CN.pdf)
 
 ## How to use GoStar
 
+The instructions below use English translations of the GoStar interface labels.
+
 1. **Install the plugin.** Download and extract `GoStar-0.6.15.zip` from the repository’s `dist/` directory. In STAR-CCM+, open **Tools → Plugins → Downloaded → Add Plugins**, select `plugin/GoStar-0.6.15.nbm`, install it and restart STAR. The tested environment is Linux with STAR-CCM+ 2406.0001 (19.04.009-R8) and Java 21.
 2. **Connect the simulation and model.** Open an existing SIM or create and save a new one. Open **Tools → GoStar** and check the target simulation at the top of the panel. Under **Settings → Model connection**, choose one of the two options below.
-3. **Send a request.** Choose **自动执行** to apply changes, **先预览** to review a proposed edit, or **只问答** to ask about the current setup. Name the object, describe the task and specify the operating conditions. Press **Ctrl+Enter** to send.
+3. **Send a request.** Choose **Auto Execute** to apply changes, **Preview First** to review a proposed edit, or **Q&A Only** to ask about the current setup. Name the object, describe the task and specify the operating conditions. Press **Ctrl+Enter** to send.
 4. **Read the results.** Chat shows the saved changes and measured values. Open **Task report** for individual operations, parameter values and output paths. For a file named `wing.sim`, the Markdown and JSON reports are saved alongside it in `wing.sim.ai-reports/`.
 
 For example, open a SIM with an existing volume mesh and send this request in automatic mode:
@@ -33,7 +35,7 @@ Close Settings and select **More ⋯ → Check connection**. Once the model resp
 
 ### Stop, regenerate and resume a conversation
 
-In **只问答** (Q&A), API replies appear as they arrive. Click **取消** (Cancel) to keep the text already received. **重新生成** (Regenerate) answers the last question again in Q&A mode. Reopen the same saved SIM at the same path to resume the conversation. GoStar stores messages locally in `~/.gostar/chat.sqlite`. When the estimated history exceeds 2,000 tokens, requests use a memo and the latest four messages.
+In **Q&A Only**, API replies appear as they arrive. Click **Cancel** to keep the text already received. **Regenerate** answers the last question again in Q&A mode. Reopen the same saved SIM at the same path to resume the conversation. GoStar stores messages locally in `~/.gostar/chat.sqlite`. When the estimated history exceeds 2,000 tokens, requests use a memo and the latest four messages.
 
 In the STAR 2406 GUI test with `deepseek-v4.1-flash`, the reply grew from 19 to 37 to 58 characters before cancellation. After restarting STAR, the question, partial reply and cancellation marker reappeared. [Screenshot after reopening](docs/figures/chat-0615-reopened.png)
 
