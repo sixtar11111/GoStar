@@ -5,7 +5,7 @@ Use chat inside STAR-CCM+ to edit the active SIM, generate a mesh, run the solve
 ## How to use GoStar
 
 1. **Install the plugin.** Download and extract `GoStar-0.6.15.zip` from the repository’s `dist/` directory. In STAR-CCM+, open **Tools → Plugins → Downloaded → Add Plugins**, select `plugin/GoStar-0.6.15.nbm`, install it and restart STAR. The tested environment is Linux with STAR-CCM+ 2406.0001 (19.04.009-R8) and Java 21.
-2. **Connect the simulation and model.** Open an existing SIM or create and save a new one. Open **Tools → GoStar** and check the target simulation at the top of the panel. In **Settings**, enter the provider, API endpoint, model ID and key, then select **Check connection**.
+2. **Connect the simulation and model.** Open an existing SIM or create and save a new one. Open **Tools → GoStar** and check the target simulation at the top of the panel. Under **Settings → Model connection**, choose one of the two options below.
 3. **Send a request.** Choose **自动执行** to apply changes, **先预览** to review a proposed edit, or **只问答** to ask about the current setup. Name the object, describe the task and specify the operating conditions. Press **Ctrl+Enter** to send.
 4. **Read the results.** Chat shows the saved changes and measured values. Open **Task report** for individual operations, parameter values and output paths. For a file named `wing.sim`, the Markdown and JSON reports are saved alongside it in `wing.sim.ai-reports/`.
 
@@ -14,6 +14,22 @@ For example, open a SIM with an existing volume mesh and send this request in au
 > Locate cells with a skewness angle of 90° or more in the full-aircraft mesh. Try improving the mesh, compare the maximum angle, the number of cells at or above 90° and first-layer wall coverage, then save the better mesh. Skip the flow solve.
 
 To search the installed STAR help, use Python 3.10 or later and select the extracted `runtime/` folder under **Simulation ⋯ → Library directory**.
+
+### Configure the model connection
+
+**Option 1 — Use your local Codex CLI**
+
+1. Install Codex CLI on the computer running STAR, under the same user account. Run `codex login` in a terminal and complete sign-in.
+2. In GoStar, open **Settings → Model connection** and select **Codex CLI**. GoStar uses the CLI login and default model. Leave the API key field empty.
+3. If STAR cannot find Codex, enter the full path to the `codex` executable in **Model settings**. On Linux, run `command -v codex` to find it.
+
+**Option 2 — Use a provider API key**
+
+1. Under **Settings → Model connection**, select **DeepSeek**, **Kimi (China)**, **Kimi (International)** or **Custom compatible API**.
+2. Open **Model settings** and check the **Chat Completions URL** and **model ID**. The DeepSeek preset uses `https://api.deepseek.com/chat/completions`. For a third-party platform, enter its compatible endpoint and a model ID enabled for your account.
+3. Select **Import API Key…**, paste the key issued by that same platform and save it. The key stays in memory for the current assistant panel. Import it again after reopening the panel.
+
+Close Settings and select **More ⋯ → Check connection**. Once the model responds successfully, send your first task.
 
 ### Stop, regenerate and resume a conversation
 
