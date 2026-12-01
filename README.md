@@ -1,54 +1,47 @@
-<div align="center">
-
 # GoStar
 
-**Configure STAR-CCM+ in natural language.**
+Use chat inside STAR-CCM+ to edit the active SIM, generate a mesh, run the solver and export results. [简体中文](README.zh-CN.md) · [Illustrated guide (Chinese PDF)](docs/GoStar-0.6.15-User-Guide.zh-CN.pdf)
 
-![Version](https://img.shields.io/badge/version-0.6.3-147D92)
-![STAR](https://img.shields.io/badge/STAR--CCM%2B-2406-005F73)
-![Java](https://img.shields.io/badge/Java-21-617078)
+## How to use GoStar
 
-[简体中文](README.zh-CN.md) · [Installation](docs/INSTALL.md) · [Aerodynamic reports](docs/REPORTS.md) · [Changelog](RELEASE_NOTES.md)
+1. **Install the plugin.** Download and extract `GoStar-0.6.15.zip` from the repository’s `dist/` directory. In STAR-CCM+, open **Tools → Plugins → Downloaded → Add Plugins**, select `plugin/GoStar-0.6.15.nbm`, install it and restart STAR. The tested environment is Linux with STAR-CCM+ 2406.0001 (19.04.009-R8) and Java 21.
+2. **Connect the simulation and model.** Open an existing SIM or create and save a new one. Open **Tools → GoStar** and check the target simulation at the top of the panel. In **Settings**, enter the provider, API endpoint, model ID and key, then select **Check connection**.
+3. **Send a request.** Choose **自动执行** to apply changes, **先预览** to review a proposed edit, or **只问答** to ask about the current setup. Name the object, describe the task and specify the operating conditions. Press **Ctrl+Enter** to send.
+4. **Read the results.** Chat shows the saved changes and measured values. Open **Task report** for individual operations, parameter values and output paths. For a file named `wing.sim`, the Markdown and JSON reports are saved alongside it in `wing.sim.ai-reports/`.
 
-</div>
+For example, open a SIM with an existing volume mesh and send this request in automatic mode:
 
-GoStar connects your model to the STAR window: inspect the selected SIM, apply configuration changes, and save the results and task report.
+> Locate cells with a skewness angle of 90° or more in the full-aircraft mesh. Try improving the mesh, compare the maximum angle, the number of cells at or above 90° and first-layer wall coverage, then save the better mesh. Skip the flow solve.
 
-## Features
+To search the installed STAR help, use Python 3.10 or later and select the extracted `runtime/` folder under **Simulation ⋯ → Library directory**.
 
-- **Geometry and mesh** — CAD import and repair, fluid domains, Boolean operations, local refinement, prism layers and mesh generation.
-- **Physics and solving** — regions, boundaries, empty-boundary cleanup, flow conditions, SA/SST turbulence models and iteration-controlled solving.
-- **Reports and visualization** — forces, moments and coefficients, monitors, history plots, field functions, sections and scenes.
-- **Java API** — installed documentation search, runtime method discovery, and native property reads and writes.
+### Stop, regenerate and resume a conversation
 
-Includes **51 execution entries and 21 query entries**. Changes pass parameter checks, native readback and saving. Chat lists the results; task reports contain full parameters and recovery-file paths.
+In **只问答** (Q&A), API replies appear as they arrive. Click **取消** (Cancel) to keep the text already received. **重新生成** (Regenerate) answers the last question again in Q&A mode. Reopen the same saved SIM at the same path to resume the conversation. GoStar stores messages locally in `~/.gostar/chat.sqlite`. When the estimated history exceeds 2,000 tokens, requests use a memo and the latest four messages.
 
-## Installation
+In the STAR 2406 GUI test with `deepseek-v4.1-flash`, the reply grew from 19 to 37 to 58 characters before cancellation. After restarting STAR, the question, partial reply and cancellation marker reappeared. [Screenshot after reopening](docs/figures/chat-0615-reopened.png)
 
-1. Download and extract `dist/GoStar-0.6.3.zip`.
-2. In STAR, open **Tools → Plugins → Downloaded → Add Plugins**, select `plugin/GoStar-0.6.3.nbm`, install and restart.
-3. Open a SIM and connect it through **Tools → GoStar**.
-4. In **Settings**, enter your provider, API endpoint, model ID and key.
-5. Select **Automatic execution** or **Review**, then describe the task.
+## Supported features
 
-Environment: **Linux · STAR-CCM+ 2406.0001 / 19.04.009-R8 · Java 21**.
+| Workflow | Operations |
+|---|---|
+| Geometry and fluid domains | Import CAD, inspect dimensions and symmetry planes, build external domains, subtract solids and create fluid regions. Cap planar STL openings and generate an exterior surface with Surface Wrapper. |
+| Meshing and quality | Set surface sizes, local refinement and prism layers. Generate surface or volume meshes, locate high-skew cells in Lab coordinates and compare peak angles, threshold counts and first-layer coverage. If local sizing worsens quality, try adjusting curvature resolution and surface growth. |
+| Physics and solver | Set flow and boundary conditions, select SA or SST k-ω turbulence and wall treatment, run or continue for a specified number of iterations, and read back iteration counts and loads. |
+| Propellers and rotating regions | Set axes, hub positions, speeds and rotor–stator interfaces. Translate or rotate selected propellers with their rotating regions, then check blade-wall faces and interface coverage after remeshing. |
+| Reports and postprocessing | Create force, moment and coefficient reports, edit reference quantities, and create monitors, history plots, sections and scenes. Export static pressure, Cp, y⁺ and Lab coordinates at wall-face centres to CSV. |
+| Java API | Search the installed STAR Java API, select objects in the active SIM, call matching methods to create child objects or edit properties, and read back the resulting values. |
 
-Optional help retrieval uses Python 3.10+. Select the extracted `runtime/` under **Simulation ⋯ → Library directory**. Java API inspection and simulation editing run directly in the plugin.
+## Test cases
 
-## Examples
+| Case | Operation and measured result |
+|---|---|
+| RAE2822 airfoil | Exported static pressure and Cp at 260 wall-face centres from the SA solution. Matching the samples to STAR reference data by coordinate gave a maximum absolute Cp difference of zero. Reopening the SIM confirmed the subsequent switch to SST k-ω with All y+ wall treatment. [Test record](docs/PLUGIN_TEST_GUIDE.zh-CN.md) |
+| Full flying wing | Imported a STEP file into an empty SIM and configured an external domain at sea-level Mach 0.15. An 8 mm target wing surface size, a 1 mm minimum and eight prism layers produced 664,071 volume cells. [Test record](docs/PLUGIN_TEST_GUIDE.zh-CN.md) |
+| Half-wing | Located high-skew cells at a trailing-edge kink, refined the affected surface and restored local first-layer coverage. Maximum skewness fell from 156.33° to 88.59°. The count at or above 90° fell from 19 to zero, and all 85,048 wall-face centres had positive first-layer height. [Mesh sections](docs/VALIDATION_0612.md) |
+| LA-8 full aircraft | DeepSeek Flash called GoStar to improve the coarse mesh. Local sizing raised peak skewness from 91.99° to 105.75°. GoStar removed that control and tried 36 curvature points per circle with a surface growth rate of 1.20. The saved mesh reached 88.54°, with the count at or above 90° down from two to zero. [Both mesh trials](docs/VALIDATION_0614.md) |
+| PPTC single propeller in air | Continued a 900 rpm run from iteration 100 to 105. The signed reports returned −2.489601 N thrust and +0.1292351 N·m torque. The blade static-pressure export contained 43,563 rows. [Test record](docs/PLUGIN_TEST_GUIDE.zh-CN.md) |
+| Four-propeller fixed-wing aircraft | Changed the c1 rotating region to 1,650 rpm and read back 1,800 rpm on each of the other three rotors. Created a Lab +X force report integrating pressure and shear on the w1 blade wall. [Test record](docs/PLUGIN_TEST_GUIDE.zh-CN.md) |
+| Cessna 172P nose propeller | Wrapped the STL and computed an axial force of −47.5815 N along Lab +X at 1,000 rpm in a 20 m/s axial inflow. |
 
-> Inspect the current mesh controls and list surface sizes and prism-layer settings.
-
-> Create a drag coefficient report on the Wing wall: Lab direction [1,0,0], reference density 1.18 kg/m³, speed 210 m/s and area 2.5 m². Include pressure and shear, disable idealization, and create a monitor and history plot.
-
-> Change that report's reference area to 3.25 m² and retain the other settings.
-
-## Build and test
-
-```bash
-python3 plugin/build_plugin.py --star-home /path/to/STAR-CCM+19.04.009-R8 --jdk /path/to/jdk21
-python3 packaging/build_distributions.py
-python3 -m unittest discover -s tests -p 'test_gostar_release.py'
-```
-
-[Test results](docs/VALIDATION_063.md) · [Security review](docs/SECURITY_REVIEW_062.md)
+![Half-wing mesh at the same trailing-edge section before and after local refinement](docs/figures/half-wing-mesh-section.png)

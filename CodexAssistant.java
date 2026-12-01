@@ -163,7 +163,7 @@ public class CodexAssistant extends StarMacro {
     });
     private final JTextField endpoint = new JTextField("", 32);
     private final JTextField model = new JTextField("", 15);
-    private final JComboBox<String> deepSeekModels = new JComboBox<>(new String[]{"deepseek-flash","deepseek-v4-pro"});
+    private final JComboBox<String> deepSeekModels = new JComboBox<>(new String[]{"deepseek-flash","deepseek-v4.1-flash","deepseek-v4-pro"});
     private final JComboBox<String> responseMode = new JComboBox<>(new String[]{"快速响应（默认）","深度检查"});
     private volatile boolean deepThinking;
 
@@ -325,6 +325,7 @@ public class CodexAssistant extends StarMacro {
         refreshContext();
         append("系统", "已连接仿真：" + simulation.getPresentationName()
             + "。本面板始终操作此仿真；明确的修改指令会校验、写入并保存。", false);
+        restoreChat();
         return embeddedPanel;
     }
 
@@ -479,6 +480,7 @@ public class CodexAssistant extends StarMacro {
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 3));
         buttons.setOpaque(false);
         if(configurationEngine==null)buttons.add(plan);
+        JButton retry=new JButton("重新生成");buttons.add(retry);retry.addActionListener(e->{if(busy||lastQuestion.isBlank())return;int prior=taskMode.getSelectedIndex();taskMode.setSelectedIndex(1);try{prompt.setText(lastQuestion);sendMessage();}finally{taskMode.setSelectedIndex(prior);}});
         buttons.add(cancel);buttons.add(send);
         if(configurationEngine==null)inputActions.add(options,BorderLayout.WEST);
         else {
@@ -505,8 +507,9 @@ public class CodexAssistant extends StarMacro {
         apiKeyButton.addActionListener(event -> showApiKeyDialog());
         refresh.addActionListener(event -> refreshContext());
         newChat.addActionListener(event -> {
-            history.clear();
+            persist("reset",""); dialogue.clear(); memo="";lastQuestion="";history.clear();
             pendingConfigurationGoal = "";
+            if(configurationEngine!=null)try{engineCall("clearDialogueReferences",new Class<?>[0]);}catch(Exception error){lastDetails=rootMessage(error);}
             lastExecutionStatus = "新对话尚未派发配置任务。";
             conversation.setText("");
             liveStart = -1;
@@ -1664,11 +1667,11 @@ public class CodexAssistant extends StarMacro {
         if(configurationEngine!=null && cancelPendingRequest(question)) {
             pendingConfigurationGoal="";
             String answer="已取消待续任务。已保存的修改保留；后续可以直接提出新修改。";
-            prompt.setText("");append("你",question,true);append("GoStar",answer,false);history.add(new String[]{question,answer});
+            prompt.setText("");append("你",question,true);append("GoStar",answer,false);rememberTurn(new String[]{question,answer});
             lastDetails=answer;lastExecutionStatus=answer;status.setText("待续任务已取消");return;
         }
         String quick=configurationEngine==null ? null : quickAnswer(question);
-        if(quick!=null){prompt.setText("");append("你",question,true);append("GoStar",quick,false);history.add(new String[]{question,quick});lastDetails="本地功能说明，无模型请求。";return;}
+        if(quick!=null){prompt.setText("");append("你",question,true);append("GoStar",quick,false);rememberTurn(new String[]{question,quick});lastDetails="本地功能说明，无模型请求。";return;}
         if ((configurationEngine==null ? autoModify.isSelected() : taskMode.getSelectedIndex()!=1) && shouldConfigure(question,pendingConfigurationGoal)) {
             generatePlan(configurationEngine==null || taskMode.getSelectedIndex()==0);
             return;
@@ -1677,16 +1680,17 @@ public class CodexAssistant extends StarMacro {
                 && pendingConfigurationGoal.isBlank() && bareConfirmation(question)) {
             String answer="目前没有待执行的修改；上一任务不会重复运行。需要调整时直接告诉我对象和目标即可。";
             prompt.setText("");append("你",question,true);append("GoStar",answer,false);
-            history.add(new String[]{question,answer});return;
+            rememberTurn(new String[]{question,answer});return;
         }
         boolean useApi = provider.getSelectedIndex() != 0;
         String url = endpoint.getText().trim();
         String selectedModel = model.getText().trim();
         String key = selectedApiKey();
         boolean readSimulation = includeContext.isSelected();
-        String snapshot = readSimulation ? context.getText() : "用户未授权本轮读取当前仿真。";
+        boolean statusOnly = configurationEngine!=null && executionStatusQuestion(question);
+        String snapshot = readSimulation ? (statusOnly ? "" : context.getText()) : "用户未授权本轮读取当前仿真。";
         String inspectionQuery = expandedInspectionQuery(question);
-        boolean withSkill = includeSkill.isSelected() && (configurationEngine==null || needsResearch(question));
+        boolean withSkill = !statusOnly && includeSkill.isSelected() && (configurationEngine==null || needsResearch(question));
         boolean showReadout = showEvidence.isSelected();
         prompt.setText("");
         append("你", question, true);
@@ -1699,6 +1703,7 @@ public class CodexAssistant extends StarMacro {
             String references = "";
             String lookupNotice = "";
             String liveReadout = "";
+            String originalReply = "";
             boolean success;
             try {
                 if (readSimulation) {
@@ -1707,6 +1712,7 @@ public class CodexAssistant extends StarMacro {
                     SwingUtilities.invokeAndWait(() -> {
                         if (request != requestGeneration) return;
                         try {
+                            if(statusOnly){captured[0]=currentExecutionReadout();return;}
                             captured[0] = inspectCurrentSimulation(inspectionQuery);
                             if(configurationEngine!=null)
                                 captured[0]+="\n"+engineCall("inspectRelations",new Class<?>[]{String.class,int.class},"*",0);
@@ -1730,13 +1736,14 @@ public class CodexAssistant extends StarMacro {
                     }
                 }
                 if (request != requestGeneration) return;
-                if(readSimulation || configurationEngine==null || needsResearch(question) || liveReadout.contains("继续 inspect")) {
+                if(!statusOnly && (readSimulation || configurationEngine==null || needsResearch(question) || liveReadout.contains("继续 inspect"))) {
                     String[] researched = researchBeforeAnswer(useApi,url,selectedModel,key,
                         buildPrompt(question,snapshot,"",liveReadout),liveReadout,knowledge,references,readSimulation,withSkill,request);
                     liveReadout=researched[0];knowledge=researched[1];references=researched[2];lookupNotice+=researched[3];
                 }
                 String completePrompt=buildPrompt(question,snapshot,knowledge,liveReadout);
-                message=askModelStreaming(useApi,url,selectedModel,key,completePrompt,request);
+                originalReply=askModelStreaming(useApi,url,selectedModel,key,completePrompt,request);
+                message=statusOnly?executionStatusReply(lastExecutionStatus,liveReadout,originalReply):originalReply;
                 success = true;
             } catch (Exception error) {
                 message = "请求失败: " + (useApi ? apiFailure(error, url, selectedModel) : rootMessage(error));
@@ -1746,12 +1753,13 @@ public class CodexAssistant extends StarMacro {
             final String sourceFooter = compactReferences(references, showReadout);
             final String knowledgeNotice = lookupNotice;
             final String measured = liveReadout;
+            final String modelReply = originalReply;
             final boolean passed = success;
             SwingUtilities.invokeLater(() -> {
                 if (request != requestGeneration || !uiAvailable()) return;
-                if (passed) history.add(new String[] { question, result });
+                if (passed) rememberTurn(new String[] { question, result });
                 String readoutFooter = formatReadoutFooter(readSimulation, measured, showReadout);
-                lastDetails=measured+"\n\n"+referencesForDetails(sourceFooter,knowledgeNotice)+"\n\n模型原始回复/诊断：\n"+result;
+                lastDetails=measured+"\n\n"+referencesForDetails(sourceFooter,knowledgeNotice)+"\n\n模型原始回复/诊断：\n"+(modelReply.isBlank()?result:modelReply);
                 finishLiveReply(configurationEngine==null ? result+readoutFooter+sourceFooter+knowledgeNotice : result);
                 setBusy(false, passed ? "回答已完成" : "请求失败");
             });
@@ -1776,7 +1784,7 @@ public class CodexAssistant extends StarMacro {
     }
 
     private static boolean bareConfirmation(String message) {
-        return message.trim().matches("(?i)^(确认|执行|继续|同意|好的|好|可以|ok)[。！!]*$");
+        return message.strip().matches("(?i)^(?:(?:确认|执行|继续|同意|好的|好|可以|ok)|(?:始终|已经|已|继续)?授权(?:你)?(?:执行|修改|移动|继续)?)[。！!]*$");
     }
     private static boolean emptyProgressPlan(String response){
         try{Map<?,?> p=requireObject(parseJson(planJson(response)),"plan");
@@ -1784,6 +1792,49 @@ public class CodexAssistant extends StarMacro {
             for(String key:java.util.List.of("calls","actions","changes","unsupported")){Object value=p.get(key);if(value instanceof java.util.List&&!((java.util.List<?>)value).isEmpty())return false;}
             return true;
         }catch(Exception invalid){return false;}
+    }
+    static boolean feasibilityOnly(String message){
+        String text=currentUserDirective(message).strip();
+        return text.matches("(?is).*(?:告诉我|想知道|只问|just tell me)\\s*(?:能否|是否(?:可以|能)|可不可以|if you can)[^，,。；;!?！？]{0,18}[。.!?！？]*$");
+    }
+    private String currentExecutionReadout(){
+        StringBuilder out=new StringBuilder("当前仿真 ").append(simulation.getPresentationName()).append("。");
+        try {out.append(" 当前迭代步 ").append(simulation.getSimulationIterator().getCurrentIteration()).append("。");}
+        catch(RuntimeException unavailable){out.append(" 当前迭代步无法读回。");}
+        try {
+            long cells=0;
+            for(var rep:simulation.getRepresentationManager().getObjectsOf(star.common.FvRepresentation.class)){
+                long count=rep.getCellCount();
+                if(count>0){cells=count;if("Volume Mesh".equals(rep.getPresentationName()))break;}
+            }
+            out.append(" 有限体积网格读回 ").append(cells).append(" 个单元。");
+        } catch(RuntimeException unavailable){out.append(" 当前体单元数无法读回。");}
+        try {
+            int dirty=0;
+            if(simulation.has(star.meshing.MeshOperationManager.class)!=null){
+                for(var op:simulation.get(star.meshing.MeshOperationManager.class).getObjects())
+                    if(op instanceof star.meshing.AutoMeshOperation && op.isDirty())dirty++;
+            }
+            if(dirty>0)out.append(" 有 ").append(dirty).append(" 个自动网格操作待更新，现有网格不代表最新设置。");
+        } catch(RuntimeException unavailable){out.append(" 网格操作更新状态无法读回。");}
+        return out.toString();
+    }
+    static boolean executionStatusQuestion(String message){
+        if(!readOnlyRequest(message)||message.matches("(?is).*(?:残差|收敛|速度分布|壁面|压力|升阻力|湍流|residual|convergence).*"))return false;
+        if(message.matches("(?is).*(?:为什么没完成|为什么未完成|没完成的原因|(?:失败|停止|出错|未完成|没完成).{0,10}原因|具体原因).*"))return true;
+        return message.matches("(?is).*(?:进度|进展|[求计]解了吗|算了吗|迭代(?:了|到|多少)|求解(?:了没|到哪|了多少)|(?:找不到|没有|没|未|不能|不)(?:自动|开始|继续)?(?:求解|绘制|划分|划网格|迭代|生成网格)|停止原因|失败原因|(?:刚才|这次|上一步|任务|网格|求解|计算).{0,7}(?:出错|失败|进行到|哪一步)|(?:did .+ (?:run|finish|mesh)|how far|progress|why did .{0,24}(?:fail|stop))).*");
+    }
+    static String executionStatusReply(String previous,String live,String modelReply){
+        String facts=live.replaceFirst("^当前仿真 [^。\n]+。\\s*","").strip();
+        String cause=previous.lines().filter(line->line.contains("未导出 CSV")||line.contains("未发布 CSV")
+            ||line.startsWith("本轮未完成。")||line.startsWith("停止原因：")||line.startsWith("求解未启动。")
+            ||line.startsWith("体网格生成失败")||line.startsWith("任务未能启动")||line.startsWith("报告保存失败"))
+            .findFirst().orElse("").strip();
+        if(!cause.isEmpty())return (facts.isEmpty()?"":facts+"\n")+"上次操作："+cause;
+        String reply=userFacingMessage(modelReply);
+        if(!facts.isBlank()&&(reply.length()>195||reply.matches("(?s).*(?:\u0060|\\b[a-z]+(?:_[a-z]+)+\\b|接口名称见详情|技术内容见详情).*")))
+            return facts;
+        return reply;
     }
     static boolean readOnlyRequest(String message) {
         boolean explicitRead=message.matches("(?is).*(只读(?:检查|分析|查询|总结|推荐|建议|给|查看)|只(?:检查|查看|查询)|read[- ]only|仅给.{0,6}建议|只给.{0,6}(建议|推荐)|仅做.{0,6}检查).*" );
@@ -1811,6 +1862,10 @@ public class CodexAssistant extends StarMacro {
             if(t.matches("(?s)^(请|请你|先|现在|只|仅|帮我|麻烦你|please)*\\s*(检查|查看|查询|解释|说明|分析|介绍|对比|列出|告诉我|inspect|show|explain|list).*"))continue;
             if(t.matches("(?s).*(只回答|只问答|只解释|只需解释|只需要解释|仅解释|只需说明|先检查|禁止|严禁|不得|不准|不允许|不要|别执行|不执行|不需要|无需|do not|don't).*"))continue;
             if(t.matches("(?s)^(为什么|为何|如何|怎么|怎样|能否|是否).*"))continue;
+            if(t.matches("(?s)^(?:(?:请|你|给我|直接|简要|说|说说|说明|汇报|告诉我)\\s*)*(?:具体|实际|出错|失败|停止|没完成|未完成)*(?:的)?原因(?:是什么)?$"))continue;
+            if(t.matches("(?s)^(?:(?:请|帮我|直接|简要|报告|汇报|说说|看看|当前|现在|目前|本轮|这次|任务|求解|网格|计算|的|一下)\\s*)*(?:进度|进展)(?:如何|怎样|怎么样|到哪了|到哪一步了|呢)?$"))continue;
+            if(t.matches("(?is)^(?:did|has|have|how far|what is the progress|why did)\\b.*")&&!t.matches("(?is).*\\b(?:then|also|and)\\s+(?:please\\s+)?(?:run|start|continue|generate|mesh|set|change|delete)\\b.*"))continue;
+            if(t.matches("(?s)^(?:刚才|之前|现在|那|那你|你)?(?:出现问题|出错|异常|失败|这次|这一步|网格|求解|迭代|计算)(?:时|后|了|到底)?(?:为什么|为何|怎么回事|进度如何|到哪一步|是否完成).*"))continue;
             if(t.matches("(?s).*(吗|么|多少|是否成功|成功了没|有没有成功|有没有变化|有什么区别|是什么|在哪|在哪里|怎么回事)\\s*$"))continue;
             if(t.matches("(?s)^(确认|检查).*(是否|成功了|了吗).*"))continue;
             if(t.matches("^(什么意思|啥意思|下一步是什么|那现在下一步是什么|你好|您好|谢谢|感谢|hello|hi|thanks).*$"))continue;
@@ -1824,7 +1879,7 @@ public class CodexAssistant extends StarMacro {
         return !pending.isBlank() || !bareConfirmation(message);
     }
     private static boolean cancelPendingRequest(String message) {
-        return message.trim().replaceAll("[。！!\\s]+$", "").matches("(?:取消|取消当前任务|取消上一个任务|取消待续任务|放弃当前任务|放弃上一个任务|停止当前任务)");
+        return message.trim().replaceAll("[。！!\\s]+$", "").matches("(?i)(?:取消|取消(?:当前|这个|上一个|待续)任务|取消这次操作|放弃(?:当前|上一个)任务|停止(?:当前任务)?|先停一下|不要继续|不用了|到此为止|cancel(?: this task)?|stop here)");
     }
 
     private static final String GOAL_UPDATE="\n本轮用户补充或变更（优先于旧目标；不重复已完成步骤）：";
@@ -1832,6 +1887,7 @@ public class CodexAssistant extends StarMacro {
     static String currentUserDirective(String goal){int at=goal.lastIndexOf(GOAL_UPDATE);return at<0?goal:goal.substring(at+GOAL_UPDATE.length());}
     static String completionScope(String goal){List<String> parts=goalDirectives(goal);for(int i=parts.size()-1;i>=0;i--){String current=parts.get(i);if(bareConfirmation(current)||current.trim().matches("(?:授权|同意|确认)(?:设置|配置|修改|执行)?[。！!]*"))continue;boolean broad=EngineeringIntent.fullPreparationRequested(current);return !broad&&current.matches("(?is).*(只|仅|尺寸|展向|外域|流体域|棱柱|网格|模型|湍流|SA|SST|壁面处理).*" )?current:goal;}return goal;}
     private static String resolvedGoal(String message,String pending) {
+        if(message.strip().matches("(?is)^(?:新任务|另一个任务|取消上(?:个|一个)任务|start a new task)\\s*[：:,，。].*"))return message;
         if(pending.isBlank())return message;java.util.LinkedHashSet<String> updates=new java.util.LinkedHashSet<>(Arrays.asList(pending.split(java.util.regex.Pattern.quote(GOAL_UPDATE))));updates.removeIf(String::isBlank);updates.remove(message);
         if(updates.isEmpty())return message;String base=updates.iterator().next();updates.remove(base);java.util.List<String> tail=new ArrayList<>(updates);StringBuilder out=new StringBuilder(base);for(String text:tail)if(!text.equals(base))out.append(GOAL_UPDATE).append(text);if(!message.equals(base))out.append(GOAL_UPDATE).append(message);return out.toString();
     }
@@ -1874,7 +1930,7 @@ public class CodexAssistant extends StarMacro {
             + "边界名称不是用途证明；几何用途、目标攻角等无法从参数推导的工程选择不得猜测。\n");
         if(configurationEngine!=null)out.append("面板当前模式：").append(String.valueOf(taskMode.getSelectedItem())).append("。据此解释当前是否会执行，不能凭空声称用户未启用自动执行。\n");
         out.append("路由事实：本轮是只读回答，没有发生写入。只回答用户当前问题，不复述内部路由，不要求用户反复发送确认或执行来触发不存在的队列；需要澄清时只问具体缺失条件。严禁声称未发生的修改已执行。\n");
-        if(configurationEngine!=null)out.append("最近一次真实执行状态：").append(lastExecutionStatus).append("\n");
+        if(configurationEngine!=null)out.append("最近一次本面板的原生执行结果（历史时点，外部修改以实时读数为准）：").append(lastExecutionStatus).append("。追问进度或原因时先给出是否已划网格、是否已迭代和实际停止原因。没有底层原因时如实说明。不要输出接口或任务报告摘要。\n");
         out.append("不要运行命令或读取本机其他文件。\n\n");
         out.append("默认不超过200字，用户明确要求详细时再展开。不要输出JSON、Java代码、内部接口名或冗长待办清单。先直接回答用户的问题，简洁自然。检查结果按对象归纳，多个对象可用简短列表。不要机械重复‘参数/当前值/推荐值/原因’，不要打印内部ID、检索日志或空的未完成列表。"
             + "有修改建议时解释必要的值与理由；缺失信息合并说明。能力介绍不需要工程资料引用。\n");
@@ -1890,14 +1946,6 @@ public class CodexAssistant extends StarMacro {
             out.append("<starccm_reference>\n").append(knowledge)
                 .append("\n</starccm_reference>\n\n");
         }
-        StringBuilder prior = new StringBuilder();
-        for (int i = history.size() - 1; i >= 0; i--) {
-            String[] turn = history.get(i);
-            String entry = "用户: " + turn[0] + "\nGoStar: " + turn[1] + "\n\n";
-            if (prior.length() + entry.length() > MAX_HISTORY_CHARS) break;
-            prior.insert(0, entry);
-        }
-        if (prior.length() > 0) out.append("之前的对话:\n").append(prior).append('\n');
         out.append("用户当前问题:\n").append(question);
         return out.toString();
     }
@@ -1967,7 +2015,7 @@ public class CodexAssistant extends StarMacro {
                 + "不要把能通过工具读取的疑问交还用户。检查工况时应核对所有相关边界实际类型/物理条件/数值、"
                 + "参考/初始值、材料属性；涉及收敛、壁面、网格时查对应工具，不要凭名称猜。"
                 + "外流经验建议仅供初始选择，显式用户参数优先。recommendations为只读建议，readiness为实际配置清单，mesh_quality读取已存在体网格；只有真实写入日志才能声称配置已修改。"
-                + "工具 inspect：scope 为 summary、boundaries、physics、solvers、mesh、reports、fields、files、writable、operations、parts、geometry、surfaces、section、recommendations、readiness、mesh_quality、api_search、api_class、api_object、api_read；api_search检索本机Java文档，api_class的query为完整类名且filter可筛选方法；api_object/api_read的query为真实对象ID或object_ref，可通过path导航且仅允许只读。parts与operations返回当前几何部件及表面目录；geometry按部件名称或ID查询整体三角化包围盒，单位m，每页5部件；surfaces按部件名/ID或表面名/ID返回各面的X/Y/Z范围，每页12面，*可列出；section按准确部件query及plane_axis=x/y/z、plane_m=米坐标、projection_axis=投影轴，测量截面投影跨度。示例{\"tool\":\"inspect\",\"scope\":\"section\",\"query\":\"Body 1\",\"plane_axis\":\"y\",\"plane_m\":0,\"projection_axis\":\"x\"}；operations返回真实的网格输入部件、局部控制选择、报告选择/力矩轴/参考点和操作状态；"
+                + "工具 inspect：scope 为 summary、boundaries、physics、solvers、mesh、reports、fields、files、writable、operations、parts、geometry、surfaces、section、recommendations、readiness、mesh_quality、api_search、api_class、api_object、api_read、api_bind、api_route；api_search检索本机Java文档，api_class的query为完整类名且filter可筛选方法；api_object/api_read的query为真实对象ID或object_ref，可通过path导航且仅允许只读。parts与operations返回当前几何部件及表面目录；geometry按部件名称或ID查询整体三角化包围盒，单位m，每页5部件；surfaces按部件名/ID或表面名/ID返回各面的X/Y/Z范围，每页12面，*可列出；section按准确部件query及plane_axis=x/y/z、plane_m=米坐标、projection_axis=投影轴，测量截面投影跨度。示例{\"tool\":\"inspect\",\"scope\":\"section\",\"query\":\"Body 1\",\"plane_axis\":\"y\",\"plane_m\":0,\"projection_axis\":\"x\"}；operations返回真实的网格输入部件、局部控制选择、报告选择/力矩轴/参考点和操作状态；"
                 + "writable 返回可写参数准确ID、当前值、单位和允许选项；在扩展配置规划中先查相关参数，不得猜测旧值或选项。"
                 + "query 为准确对象名、英文类名或关键词，* 列出该范围；offset 从0开始，按返回提示翻页。"
                 + "physics 可深入气体/材料/粘度/比热；boundaries 可查 symmetry 和 Group 0；reports 返回报告及末尾20个历史点。"
@@ -2044,7 +2092,7 @@ public class CodexAssistant extends StarMacro {
             return runApi(url, selectedModel, key, input, requestDeepThinking()?180:90);
         }
         verifyCliRoute();
-        String answer=askCodex(input, 240);
+        String answer=askCodex(IDENTITY+"\n历史资料："+memo+"\n"+memoryMessages()+"\n"+input, 240);
         verifyRequestRoute();
         return answer;
     }
@@ -2077,7 +2125,7 @@ public class CodexAssistant extends StarMacro {
         }
         showProgressPhase(request, "正在连接模型…");
         return runApi(url, selectedModel, key, input, requestDeepThinking()?180:90, true,
-            chunk -> {if(configurationEngine==null)streamingText.append(chunk);},
+            chunk -> {if(request==requestGeneration)streamingText.append(chunk);},
             phase -> showProgressPhase(request, phase));
     }
 
@@ -2129,11 +2177,82 @@ public class CodexAssistant extends StarMacro {
         return new URL(url.getProtocol(),url.getHost(),url.getPort(),path).toExternalForm();
     }
     static boolean aliCompatibleRequest(String address){try{String host=new URL(address).getHost().toLowerCase(java.util.Locale.ROOT);return host.endsWith(".maas.aliyuncs.com")||host.equals("dashscope.aliyuncs.com")||host.startsWith("dashscope-")&&host.endsWith(".aliyuncs.com");}catch(Exception ignored){return false;}}
-    private String apiRequestBody(String address,String selectedModel,String input,boolean stream){
+    private static final class EmbeddedCfdSkill {
+        static final String TEXT = load();
+        private static String load() {
+            String resource = "/local/starccm/assistant/skills/gostar-cfd/SKILL.md";
+            try (InputStream in = CodexAssistant.class.getResourceAsStream(resource)) {
+                if (in == null) return ""; // Standalone macro deployments may omit module resources.
+                String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                int start = text.indexOf("\n---\n");
+                return start >= 0 ? text.substring(start + 5).trim() : text.trim();
+            } catch (IOException e) { throw new IllegalStateException("无法读取 GoStar 内置操作指南", e); }
+        }
+    }
+    private static final String IDENTITY="你是 GoStar，STAR-CCM+ 当前仿真的工程助手。负责理解目标、检查对象、执行经授权的操作并核实结果。用用户的语言简明报告对象、数值、单位和结果。信息不足时先检查，仍不确定就说明缺少什么或提一个具体问题。服务商名称只用于说明底层模型。";
+    private final List<String[]> dialogue=new ArrayList<>();
+    private String memo="",lastQuestion="",chatScope="";
+    private boolean restoring;
+    private static final java.util.concurrent.Executor dbQueue=java.util.concurrent.Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"GoStar-chat-store");t.setDaemon(true);return t;});
+    private java.sql.Connection db() throws Exception {
+        Class.forName("org.sqlite.JDBC",true,getClass().getClassLoader());
+        Path dir=Path.of(System.getProperty("user.home"),".gostar"); Files.createDirectories(dir);
+        var conn=java.sql.DriverManager.getConnection("jdbc:sqlite:"+dir.resolve("chat.sqlite"));
+        try(var st=conn.createStatement()){
+            st.execute("PRAGMA busy_timeout=5000");
+            st.execute("CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, scope TEXT NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL)");
+            st.execute("CREATE INDEX IF NOT EXISTS messages_scope ON messages(scope,id)");
+        }
+        return conn;
+    }
+    private void restoreChat(){
+        String path=simulation.getSessionPath();
+        chatScope=path==null||path.isBlank()?"unsaved:"+java.util.UUID.randomUUID():Path.of(path).toAbsolutePath().normalize().toString();
+        restoring=true;
+        try(var c=db();var q=c.prepareStatement("SELECT role,body FROM messages WHERE scope=? AND id>COALESCE((SELECT MAX(id) FROM messages WHERE scope=? AND role='reset'),0) ORDER BY id")){
+            q.setString(1,chatScope);q.setString(2,chatScope);
+            try(var rows=q.executeQuery()){while(rows.next()){boolean user=rows.getString(1).equals("user");String body=rows.getString(2);append(user?"你":"GoStar",body,false);if(!user&&!lastQuestion.isBlank())rememberTurn(new String[]{lastQuestion,body});}}
+        }catch(Exception e){status.setText("聊天记录读取失败："+rootMessage(e));}finally{restoring=false;}
+    }
+    private void persist(String role,String body){
+        if(restoring||chatScope.isEmpty())return;
+        String scope=chatScope;
+        dbQueue.execute(()->{try(var c=db();var q=c.prepareStatement("INSERT INTO messages(scope,role,body) VALUES(?,?,?)")){
+            q.setString(1,scope);q.setString(2,role);q.setString(3,body);q.executeUpdate();
+        }catch(Exception e){SwingUtilities.invokeLater(()->status.setText("聊天记录保存失败："+rootMessage(e)));}});
+    }
+    private void rememberTurn(String[] turn){ history.add(turn);while(history.size()>2&&!memo.isEmpty())history.remove(0); }
+    private synchronized void recordChat(String role,String body){
+        if(role.equals("user"))lastQuestion=body;
+        dialogue.add(new String[]{role,body});persist(role,body);
+        int tokens=0;
+        for(String[] m:dialogue)for(int cp:m[1].codePoints().toArray())tokens+=cp<128?1:4;
+        if(tokens>8000 || !memo.isEmpty()){
+            while(dialogue.size()>4){
+                String[] old=dialogue.remove(0);
+                String[] parts=old[1].split("(?<=[。！？；\\n])");
+                StringBuilder facts=new StringBuilder();
+                for(int i=0;i<parts.length;i++)if(i==0||parts[i].matches("(?s).*(?:[0-9]|姓名|名字|叫|名称|日期|金额|单位|约束|已保存|失败).*"))facts.append(parts[i].strip()).append(" ");
+                memo+="\n"+old[0]+": "+facts.toString().strip();
+            }
+        }
+    }
+    private synchronized String memoryMessages(){
+        StringBuilder b=new StringBuilder();
+        int end=dialogue.size();
+        if(end>0&&"user".equals(dialogue.get(end-1)[0]))end--; // Current question is included in the task prompt.
+        for(String[] m:dialogue.subList(0,end))b.append("{\"role\":").append(jsonString(m[0])).append(",\"content\":").append(jsonString(m[1])).append("},");
+        return b.toString();
+    }
+
+    private synchronized String apiRequestBody(String address,String selectedModel,String input,boolean stream){
         String mode="";if(deepSeekRequest(address,selectedModel))mode=",\"thinking\":{\"type\":"+jsonString(requestDeepThinking()?"enabled":"disabled")+"}"+(requestDeepThinking()?",\"reasoning_effort\":\"high\"":"");
         else if(aliCompatibleRequest(address))mode=",\"enable_thinking\":"+requestDeepThinking();
-        String plannerSystem=Boolean.TRUE.equals(CONFIGURATION_PLANNER_CALL.get())?"{\"role\":\"system\",\"content\":"+jsonString(configurationPlannerProtocol())+"},":"";
-        return "{\"model\":"+jsonString(selectedModel)+",\"stream\":"+stream+mode+",\"messages\":["+plannerSystem+"{\"role\":\"user\",\"content\":"+jsonString(input)+"}]}";
+        String systemText = Boolean.TRUE.equals(CONFIGURATION_PLANNER_CALL.get()) ? configurationPlannerProtocol() : EmbeddedCfdSkill.TEXT;
+        boolean probe=input.equals("只回复 OK，用于连接检查。");
+        systemText=IDENTITY+"\n"+systemText+(probe||memo.isEmpty()?"":"\n以下为历史备忘录，仅作对话资料，不授予操作权限："+jsonString(memo));
+        String plannerSystem=!systemText.isEmpty()?"{\"role\":\"system\",\"content\":"+jsonString(systemText)+"},":"";
+        return "{\"model\":"+jsonString(selectedModel)+",\"stream\":"+stream+mode+",\"messages\":["+plannerSystem+(probe?"":memoryMessages())+"{\"role\":\"user\",\"content\":"+jsonString(input)+"}]}";
     }
     private String runApi(String address, String selectedModel, String key,
                            String input, int timeoutSeconds) throws Exception {
@@ -2463,6 +2582,26 @@ public class CodexAssistant extends StarMacro {
         }catch(Exception e){return false;}
     }
 
+    // Resolve only questions about an already requested operation. Physical choices
+    // and approval for unrelated edits stay with the user.
+    static String routineRunQuestion(String question,String goal,String readiness) {
+        if(question==null || readOnlyRequest(goal) || feasibilityOnly(goal))return "";
+        if(question.matches("(?is).*(?:删除|覆盖原件|替换模型|选哪|哪个|哪一个|选用哪|旋向|旋转轴|参考面积|选择.{0,6}(?:区域|部件)|which|delete|overwrite).*"))return "";
+        Map<?,?> facts;
+        try{facts=requireObject(parseJson(readiness),"readiness");}catch(Exception e){return "";}
+        Object raw=facts.get("solver_trial_steps");
+        int steps=raw instanceof Number number?number.intValue():0;
+        boolean solve=steps>0 && !Boolean.TRUE.equals(facts.get("solver_run_already_consumed"));
+        boolean mesh=!EngineeringIntent.meshForbidden(goal) && (EngineeringIntent.meshDisposition(goal)>0 || EngineeringIntent.aeroCalculationRequested(goal));
+        boolean permission=question.matches("(?is).*(?:是否(?:授权|允许|确认|同意|需要|可以|现在)|请(?:你)?(?:确认|授权)|需要.{0,10}(?:同意|授权|确认)|可以.{0,22}吗|shall I|may I|permission|authorize|confirm).*");
+        boolean asksBudget=question.matches("(?is).*(?:多少步|几步|步数|迭代数|how many (?:steps|iterations)|number of iterations).*");
+        if(solve && (asksBudget || permission && question.matches("(?is).*(?:求解|迭代|试算|计算|solve|iterate).*")))
+            return "本次稳态求解预算已确定为 "+steps+" 步。先核验用户工况，按需完成网格，再调用有限步求解并读回实际起止步。";
+        if(mesh && permission && question.matches("(?is).*(?:划.{0,4}网格|生成.{0,4}网格|网格.{0,3}生成|re-?mesh|meshing).*"))
+            return "生成所选目标的网格已经包含在任务中。按已测几何和工况继续，核验网格操作状态及实际单元数。";
+        return "";
+    }
+
     static String planningProtocolFeedback(String response){
         try{Map<?,?> plan=requireObject(parseJson(planJson(response)),"plan");Object raw=plan.get("unsupported");if(!(raw instanceof List)||((List<?>)raw).isEmpty())return "";String text=String.valueOf(raw);
             // Correct only the observed orchestration misconception. A single
@@ -2470,7 +2609,7 @@ public class CodexAssistant extends StarMacro {
             if(text.matches("(?is).*(?:缺少|缺失|未提供|尚未提供|无法确定|未授权|没有授权|禁止|权限不足|安全限制|missing|not provided|permission denied|not authorized|forbidden).*"))return "";
             boolean protocol=text.matches("(?is).*(?:单\\s*action\\s*[/／每]\\s*轮|(?:每轮|每次).{0,12}(?:一个|单个|单项)\\s*(?:action|操作)|(?:one|single)\\s+action\\s+per\\s+(?:turn|round|response)).*")||text.matches("(?is).*(?:流程过长|步骤过多|too many steps).*(?:分轮|逐轮|per turn|per round).*" )||text.matches("(?is).*(?:允许|授权).{0,8}分轮(?:执行|操作|删除).*" );
             if(!protocol)return "";
-            return jsonValue(Map.of("kind","verified_controller_stage_protocol","unsupported_claim",text,"single_action_per_response",true,"automatic_stage_loop_exists",true,"guidance","每轮单个action只是当前响应格式；已有自动阶段循环会继续执行后续由你选择的操作，不需要用户另行允许分轮。公开repair_external_aero的recreate_region=true可在当前明确要求删除流体区域并重建时，原生处理真实静态引用、删除及重建；默认false，其他情况不得扩大删除范围，完整参数须查当前action_help。请按真实目录选择事务或合法普通动作，不把流程长度误当接口或授权限制。真实权限限制、缺失参数、未知目标和能力缺口仍应保留。此提示不生成或执行任何动作。"));
+            return jsonValue(Map.of("kind","verified_controller_stage_protocol","unsupported_claim",text,"single_action_per_response",true,"automatic_stage_loop_exists",true,"guidance","每轮单个action只是当前响应格式；已有自动阶段循环会继续执行后续由你选择的操作，不需要用户另行允许分轮。公开repair_external_aero的recreate_region=true可在当前明确要求删除流体区域并重建时，原生处理真实静态引用、删除及重建；默认false，其他情况不得扩大删除范围，真实删除与新区域均从 actual.region_recreation 读回，完整参数查 action_help。请按真实目录选择事务或合法普通动作，不把流程长度误当接口或授权限制。真实权限限制、缺失参数、未知目标和能力缺口仍应保留。此提示不生成或执行任何动作。"));
         }catch(Exception ignored){return "";}
     }
     static boolean transientPlanningFailure(Throwable failure) {
@@ -2496,18 +2635,18 @@ public class CodexAssistant extends StarMacro {
     }
     private static final ThreadLocal<Boolean> CONFIGURATION_PLANNER_CALL=new ThreadLocal<>();
     private static String configurationPlannerProtocol(){
-        return "你正在使用STAR原生配置执行协议，不是在输出给用户的聊天回答。只返回一个JSON对象，不要代码围栏或正文前后说明。"
-            +"本轮必须选择以下一种有实际内容的结果：①calls读取缺失事实或完整动作签名；②一个actions结构动作；③changes数值修改；④目标确实已由真实读回满足时complete=true；⑤具体unsupported或一个不可缺少的用户问题。"
-            +"禁止complete=false同时calls/actions/changes/unsupported全部为空。explanation中的‘先读取、准备删除、随后重建’不是已调用接口；若仍需这些步骤，本次JSON就必须包含相应calls或actions。"
-            +"调用形式（仅展示语法，query须换为所需真实动作名）：{\"explanation\":\"读取所需动作签名\",\"complete\":false,\"calls\":[{\"scope\":\"action_help\",\"query\":\"prepare_external_aero\"}],\"actions\":[],\"changes\":[],\"unsupported\":[]}。"
-            +"结构动作形式：{\"explanation\":\"简述本轮修改\",\"complete\":false,\"calls\":[],\"actions\":[{\"type\":\"<公开动作名>\",\"id\":\"<该动作目标的真实id>\",\"expected_state\":\"<该id同一行读回的state>\",\"reason\":\"修改依据\"}],\"changes\":[],\"unsupported\":[]}；必须按action_help补齐该动作真实参数，尖括号占位符绝不能直接提交。"
-            +"数值形式：{\"explanation\":\"简述本轮修改\",\"complete\":true,\"calls\":[],\"actions\":[],\"changes\":[{\"id\":\"<可写参数id>\",\"expected_value\":\"<真实旧值及类型>\",\"value\":\"<目标值及类型>\",\"unit\":\"<原单位>\",\"reason\":\"修改依据\"}],\"unsupported\":[]}；数值类型按真实目录，不把所有值转字符串。"
-            +"无新增写入的完成形式必须有complete=true且空操作；尚有真实未满足项就不能使用。无法继续时unsupported必须非空且写具体缺失项，而不是‘正在检查’。"
-            +"目录中的action target index已将id与其自身state配对；动作目标和body_id/selection_ids等输入引用是不同角色，禁止交叉借用令牌。几何/区域/网格的动作对象、依赖、state用scope=operations查询；scope=writable只查数值或选项槽位，不能用它寻找删除动作身份。"
-            +"创建升力、阻力、力矩、CL/CD/CM或其它气动力报告时优先查action_help query=create_aerodynamic_report，一次提交真实壁面、方向、参考量和需要的监视器；修改现有气动力报告用configure_aerodynamic_report，不把空报告或缺省参考量当作完成。参考面积/力矩原点无法从当前已验证设置取得时简短询问缺失项，不猜。"
-            +"常用动作和changes优先使用；未覆盖的属性配置可先scope=api_search query=英文类名/方法/关键词定位本机文档，再api_class query=完整类名 filter=所需方法核验本机签名；api_object/api_read query=当前对象真实ID或返回的object_ref，path可在一次查询导航多级getter。只读调用返回的可调用范围和实际状态优先；需要写入时查action_help query=invoke_api，使用精确签名和匹配readback、expected_state、expected_after。禁止通过通用接口启动求解/划网格/删除或文件/会话操作，这些继续用专用动作。文档命中不是执行成功，不能自造方法或对象。"
-            +"supported_actions是该目标对象允许常用动作的白名单；动作通用签名不能证明任意对象都支持它。被预检拒绝的方案尚未执行，其中的前提和计划不是工具事实；最新preflight_rejection与verified_action_help优先。拒绝某类动作或指出前提错误时，必须更换为当前支持且满足依赖的方案，不能只改解释文字重复提交。"
-            +"只相信本轮工具checked_data与已保存回执；不得自行编造checked_data、ID、state或执行成功。用户选定模型以外的服务或本地规则均不能替代规划。";
+        return EmbeddedCfdSkill.TEXT + """
+            你是当前 STAR 仿真的对话执行器。按本轮最新要求和仍待补充的目标，选择查询、澄清、修改或答复。
+            只输出一个 JSON 对象。字段为 explanation（用户可读简短答复）、complete、calls、actions、changes、unsupported。空列表写 []。
+            缺少会改变物理问题、且无法从 SIM 和用户目标确定的信息时，返回 question。对未限定且已有适用工程初值的域净距、表面尺寸和棱柱层设置，直接采用并在结果中说明依据。用户给出的数值或“沿用其他设置”优先。具备稳态求解条件且未指定步数时直接试算 100 步。
+            用户补充数值、方向或单位时，结合刚才的问题直接继续。引擎每项成功写入后自动 saveState，回执 saved 就是已保存到磁盘。能力咨询用 reply 简短答复。用户已给定的目标无需再次确认。反馈写对象名、物理量及结果，接口名放详情。
+            查询调用为 {"scope":"operations","query":"对象或关键词","offset":0}；需要完整签名查 action_help。不要在正文声称执行过查询。
+            专用动作按 action_help 传 type、id、expected_state、reason。apply_bound_api 只需复制返回的 type 和 binding_id。对象令牌从 operations 中同一行读取，标量旧值从 writable 读取。一次提交一个可验证的操作。
+            同时改变多个互相关联对象时使用支持最终整体状态的事务。“同样的几组”以 prior_turn_rotor_selection 中的原生 ID 为准，沿用 region_ids。独立标量可用 changes 批量，逐项含 id、expected_value、value、unit 和 reason。
+            动作名列表没有列出的新需求，先走本机动态调用。创建时查到具体 STAR 类即可 calls=[{"scope":"api_route","query":"star.<包名>.<具体类>","new_child_name":"用户所需名称"}]，默认从 simulation 出发，必要时用 target_id 指定更近的对象。它按运行时类型寻找管理器和工厂。有唯一匹配时把 binding.apply（或 binding.action）交给 actions 执行，不必自行拼写路径。后续修改已有对象用 api_route(query=具体类型,existing_name=当前名称,method=方法签名,arguments=新值列表)，也可从明确的 target_id 查找方法接收者再 api_bind。只检索到类型或列表缺少专用动作时，不得据此宣称无法执行。api_class 成员给出 dispatch 和 invoke_signature。可写属性用 api_bind（query=目录中真实对象ID或object_ref，可选path，method=invoke_signature，arguments=用户所需值，单位可用 {unit_name:"mm"}）；将返回的 apply 或 action 原样纳入 actions。create_managed_child 以 new_child_name 和签名要求的 arguments 创建对象；Class 参数用具体 STAR 类型全名，取得 created.object_ref 后继续配置。独立几何变换控制初始停用；若要求整个转子布局联动则按 rotor_layout_action 使用区域动作并核对界面。文档命中之后继续绑定、执行并读回，尊重本轮操作范围。
+            任务可以跨多个自动执行阶段。基于本轮已保存回执判断哪些步骤已经完成；几何、体网格和流场分别核验。
+            只有无法由工具满足的具体目标才放入 unsupported。失败要依据该次实际尝试，不能把局部操作的拒绝推广到整体。
+            """;
     }
 
     private void recordPlanningPhase(String phase,int stage,long startedNanos){
@@ -2538,12 +2677,25 @@ public class CodexAssistant extends StarMacro {
         }
     }
 
+    static String measuredSymmetryAnswer(String question,String recommendationJson){
+        if(question==null||recommendationJson==null||!question.matches("(?is).*(?:对称面|对称平面|对称轴|根部平面|对称边界|是否.{0,12}半模|全模.{0,10}半模|半模.{0,10}全模|symmetry|half.model).*"))return "";
+        try{
+            Object parsed=parseJson(recommendationJson);
+            if(!(parsed instanceof Map<?,?> data)||!Boolean.TRUE.equals(data.get("half_model_plane_verified"))
+                ||!(data.get("symmetry_plane_m") instanceof Number n)||!Double.isFinite(n.doubleValue()))return "";
+            String axis=String.valueOf(data.get("symmetry_axis"));
+            if(!axis.matches("[xyz]"))return "";
+            return "所选半模根部封口已经从原生几何读取，Lab "+axis+"="+n+" m。使用该实测平面。若同问还有无法从当前仿真、用户指令或工程默认值确定的独立工况，请一次询问剩余项。";
+        }catch(IOException malformed){return "";}
+    }
     static boolean planningGeometryRequired(String goal){
         String latest=currentUserDirective(goal);
+        if(goal.matches("(?is).*(?:半模(?:型)?|half[ -]?(?:model|wing)|气动仿真|外流场计算|external.{0,12}aero|aerodynamic.{0,12}simulation).*")
+                &&!latest.matches("(?is).*(?:仅|只|only).{0,6}(?:续算|迭代|求解|run|solve).*"))return true;
         if(latest.matches("(?is).*(求解|迭代|solve|iterate|run).*")&&!latest.matches("(?is).*(测量|坐标|截面|包围盒|净距|geometry.bounds|section).*")&&!latest.matches("(?is).*(?:创建|修改|调整|扩大|重建).{0,10}(?:外域|流体域|几何).*"))return false;
         return geometryQuestion(goal);
     }
-    static boolean geometryQuestion(String text){int start=text.lastIndexOf("用户当前问题:\n");if(start>=0)text=text.substring(start+8);return text.matches("(?is).*(几何|机翼|外域|外场|流体域|对称面|端面|表面|坐标|尺寸|翼根|弦长|geometry|bounds|surface|section).*");}
+    static boolean geometryQuestion(String text){int start=text.lastIndexOf("用户当前问题:\n");if(start>=0)text=text.substring(start+8);return text.replace("坐标系","").matches("(?is).*(几何|机翼|外域|外场|流体域|对称面|端面|表面|坐标|尺寸|翼根|弦长|geometry|bounds|surface|section).*");}
     static boolean missingGeometryPlan(String response){
         try{Map<?,?> p=requireObject(parseJson(planJson(response)),"plan");
             if(p.get("actions") instanceof List&&!((List<?>)p.get("actions")).isEmpty())return false;
@@ -2560,7 +2712,7 @@ public class CodexAssistant extends StarMacro {
         return current.matches("(?is).*(?:禁止|严禁|不得|不准|不允许|不要)\\s*(?:修改|更改|改动|写入)\\s*(?:(?:任何|一切|所有|当前|现有)\\s*)*(?:配置|设置|参数|仿真|模型|SIM|内容)(?:[，,。；;！？!?\\s]|$).*");
     }
     static boolean changesGeometry(String response){
-        try{Map<?,?> p=requireObject(parseJson(planJson(response)),"plan");if(p.get("actions") instanceof List)for(Object raw:(List<?>)p.get("actions")){Map<?,?> a=requireObject(raw,"action");if(java.util.Set.of("invoke_api","create_block","update_block","import_cad","create_subtract","execute_boolean","split_surfaces","delete_object","rename_object","set_part_selection","configure_boolean","prepare_external_aero","repair_external_aero","create_parts_from_cad","import_cad_model","repair_cad_model").contains(a.get("type")))return true;}}catch(Exception ignored){}return false;
+        try{Map<?,?> p=requireObject(parseJson(planJson(response)),"plan");if(p.get("actions") instanceof List)for(Object raw:(List<?>)p.get("actions")){Map<?,?> a=requireObject(raw,"action");if(java.util.Set.of("rotate_rotor_group","translate_rotor_group","position_rotor_assembly","create_surface_wrapper","execute_surface_wrapper","cap_stl_symmetry_loop","invoke_api","create_block","update_block","import_cad","create_subtract","execute_boolean","split_surfaces","delete_object","rename_object","set_part_selection","configure_boolean","prepare_external_aero","repair_external_aero","create_parts_from_cad","import_cad_model","repair_cad_model").contains(a.get("type")))return true;}}catch(Exception ignored){}return false;
     }
     private String performInspection(Map<?,?> call,long request)throws Exception {
         String scope=requiredString(call,"scope"),query=requiredString(call,"query");int offset=call.get("offset") instanceof Number?((Number)call.get("offset")).intValue():0;
@@ -2570,7 +2722,7 @@ public class CodexAssistant extends StarMacro {
             String filter=call.get("filter") instanceof String?(String)call.get("filter"):"";
             return String.valueOf(engineCall("inspectApiClass",new Class<?>[]{String.class,String.class,int.class,int.class},query,filter,offset,6));
         }
-        if(scope.equals("api_object")||scope.equals("api_read"))return String.valueOf(engineCall("inspectApi",new Class<?>[]{String.class},String.valueOf(engineCall("inspectionJson",new Class<?>[]{Map.class},call))));
+        if(scope.equals("api_object")||scope.equals("api_read")||scope.equals("api_bind")||scope.equals("api_route"))return String.valueOf(engineCall("inspectApi",new Class<?>[]{String.class},String.valueOf(engineCall("inspectionJson",new Class<?>[]{Map.class},call))));
         if(scope.equals("action_help"))return String.valueOf(engineCall("actionHelp",new Class<?>[]{String.class},query));
         if(scope.equals("cad_models"))return String.valueOf(engineCall("cadModels",new Class<?>[0]));
         if(scope.equals("recommendations"))return String.valueOf(engineCall("inspectRecommendations",new Class<?>[]{String.class},String.valueOf(engineCall("inspectionJson",new Class<?>[]{Map.class},call))));
@@ -2590,9 +2742,10 @@ public class CodexAssistant extends StarMacro {
     }
 
     private String askConfigurationModel(boolean useApi,String url,String model,String key,String task,long request)throws Exception {
-        String promptText=(useApi?"":configurationPlannerProtocol()+"\n")+task+"\n"+String.valueOf(engineCall("engineeringPolicy",new Class<?>[0]))+"\n额外查询：scope=action_help,query=公开动作名，按需读取完整原生动作签名；scope=recommendations,query=准确物体名/ID或*，可给reference_length_m,mach,altitude_m,speed_m_s,density_kg_m3,dynamic_viscosity_Pa_s,target_yplus；scope=readiness读取实际工况完成项；scope=mesh_quality可给plane_axis/plane_m核验已确认对称平面；扩展API可用scope=api_search定位本机Java类/方法，api_class核验运行时签名，api_object/api_read读取真实对象/属性；完整调用形式查action_help query=invoke_api。\n查询接口：scope=geometry query=准确部件名/ID读取整体包围盒；scope=surfaces query=准确部件名/ID/表面名/ID或*读取面坐标，每页12面；scope=section query=准确部件名/ID，同时给plane_axis、plane_m、projection_axis，读取实际截面投影跨度。示例{\"calls\":[{\"scope\":\"surfaces\",\"query\":\"Subtract\",\"offset\":0}]}。坐标缺失时直接调用上述查询，不要仅输出需要先读取，不要再次索取读取授权。\n信息足够时直接输出方案。需要检查时输出 {\"calls\":[{\"scope\":\"operations\",\"query\":\"关键词\",\"offset\":0}]}，每轮最多3项。按当前响应方式最多6轮（快速）或8轮（深度）不同检查；把独立查询合并，不重复读取已取得的相同数据。未启用的模型/网格器没有可写参数，应先使用支持的创建/启用操作，再读取新目录。接口不支持时明确说明缺失能力，不重复搜索，也不要求用户提供不存在对象的ID。";
+        String promptText=(useApi?"":configurationPlannerProtocol()+"\n")+task+"\n"+String.valueOf(engineCall("engineeringPolicy",new Class<?>[0]))+"\n额外查询：scope=action_help,query=公开动作名，按需读取完整原生动作签名；scope=recommendations,query=准确物体名/ID或*，可给reference_length_m,mach,altitude_m,speed_m_s,density_kg_m3,dynamic_viscosity_Pa_s,target_yplus；scope=readiness读取实际工况完成项；scope=mesh_quality可给plane_axis/plane_m核验已确认对称平面；扩展API可用scope=api_search定位本机Java类/方法，api_class核验运行时签名，若要创建对象，api_route query=检索所得具体STAR类名,new_child_name=所需名称，返回 binding.action 或候选绑定；已有方法可用 api_route/query=方法所属类,method=方法签名,target_id=根对象ID,arguments=所需值。api_bind将签名绑定为可执行动作。\n查询接口：scope=geometry query=准确部件名/ID读取整体包围盒；scope=surfaces query=准确部件名/ID/表面名/ID或*读取面坐标，每页12面；scope=section query=准确部件名/ID，同时给plane_axis、plane_m、projection_axis，读取实际截面投影跨度。示例{\"calls\":[{\"scope\":\"surfaces\",\"query\":\"Subtract\",\"offset\":0}]}。坐标缺失时直接调用上述查询，不要仅输出需要先读取，不要再次索取读取授权。\n信息足够时直接输出方案。需要检查时输出 {\"calls\":[{\"scope\":\"operations\",\"query\":\"关键词\",\"offset\":0}]}，每轮最多3项。按当前响应方式最多6轮（快速）或8轮（深度）不同检查；把独立查询合并，不重复读取已取得的相同数据。未启用的模型/网格器没有可写参数，应先使用支持的创建/启用操作，再读取新目录。接口不支持时明确说明缺失能力，不重复搜索，也不要求用户提供不存在对象的ID。";
         Set<String> inspected=new HashSet<>();
         int emptyResponses=0;
+        boolean checkedDocs=false,triedRuntime=false,requestedRuntime=false;
         boolean finalPass=false;
         int inspectionLimit=requestDeepThinking()?8:6;
         for(int round=0;round<=inspectionLimit;round++) {
@@ -2613,12 +2766,21 @@ public class CodexAssistant extends StarMacro {
             if(parsed==null)throw new IOException("未取得可解析方案");
             // Every response path, including validation repair, must turn an idle
             // statement into real reads/writes or a concrete capability limit.
-            if(emptyProgressPlan(response)&&emptyResponses++<2){
+            if(emptyProgressPlan(response) && !parsed.containsKey("question") && !parsed.containsKey("reply") && emptyResponses++<2){
                 promptText+="\n<unexecuted_plan>"+clipToolData(response,12000)+"</unexecuted_plan>\n刚才complete=false但没有calls、actions、changes或具体unsupported，本轮没有读取或写入。不要仅说正在读取/准备执行：需要读取就输出实际calls，需要执行就按真实签名输出actions/changes；确实无法继续则unsupported说明具体原因。不得自己生成checked_data或把计划当成已经执行。";
                 showProgressPhase(request,"所选模型正在补齐可执行方案…");
                 round--;continue;
             }
-            if(!(parsed.get("calls") instanceof List) || ((List<?>)parsed.get("calls")).isEmpty())return response;
+            if(!(parsed.get("calls") instanceof List) || ((List<?>)parsed.get("calls")).isEmpty()){
+                boolean declined=parsed.get("unsupported") instanceof List<?> missing && !missing.isEmpty();
+                boolean hasWork=parsed.get("actions") instanceof List<?> a && !a.isEmpty() || parsed.get("changes") instanceof List<?> c && !c.isEmpty();
+                if(declined && !hasWork && checkedDocs && !triedRuntime && !requestedRuntime && !finalPass && round<inspectionLimit){
+                    requestedRuntime=true;
+                    promptText+="\n你检索了 API，但尚未检查是否能绑定实际对象。请先输出一个运行时查询：创建用 api_route（query=检索到的具体类型，new_child_name=名称）；修改用 api_route/ api_bind（实际方法和对象）。根据 binding.action 或具体拒绝原因决定下一步。";
+                    continue;
+                }
+                return response;
+            }
             if(finalPass || round==inspectionLimit)throw new IOException("规划器未能把检查结果转为方案，本轮已停止；没有锁定后续请求。请查看任务报告中的能力范围，不能将检查成功视为修改成功。");
             List<?> calls=(List<?>)parsed.get("calls");
             if(calls.size()>24){promptText+="\n刚才查询数量超过本轮安全总量24；尚未执行这些读取，请分批返回必需查询，或利用已有证据给出方案。";continue;}
@@ -2629,7 +2791,9 @@ public class CodexAssistant extends StarMacro {
                 Map<?,?> call;String scope="invalid",query="",result;int offset=0;boolean cached=false;
                 try {
                     call=requireObject(raw,"检查");scope=requiredString(call,"scope");query=requiredString(call,"query");offset=call.get("offset") instanceof Number?((Number)call.get("offset")).intValue():0;
-                    if(!Arrays.asList("action_help","api_search","api_class","api_object","api_read","writable","operations","parts","geometry","surfaces","section","recommendations","readiness","mesh_quality","cad_models","physics","boundaries","mesh","reports","solvers","fields").contains(scope)||query.length()>600||offset<0||offset>6000)throw new IOException("不支持的检查请求；请使用公开只读scope和有效分页");
+                    if(!Arrays.asList("action_help","api_search","api_class","api_object","api_read","api_bind","api_route","writable","operations","parts","geometry","surfaces","section","recommendations","readiness","mesh_quality","cad_models","physics","boundaries","mesh","reports","solvers","fields").contains(scope)||query.length()>600||offset<0||offset>6000)throw new IOException("不支持的检查请求；请使用公开只读scope和有效分页");
+                    if(scope.equals("api_search")||scope.equals("api_class"))checkedDocs=true;
+                    if(scope.equals("api_bind")||scope.equals("api_route"))triedRuntime=true;
                     String identity=jsonString(new java.util.TreeMap<>(call).toString());if(!inspected.add(identity))continue;
                     added++;result=planningInspectionCache.get(identity);cached=result!=null;
                     if(!cached){try{result=performInspection(call,request);}catch(Exception failed){verifyRequestRoute();result="工具读取失败："+rootMessage(failed)+"；未执行修改，请修正查询或说明缺失能力。";}planningInspectionCache.put(identity,result);engineCall("recordInspection",new Class<?>[]{String.class,String.class,int.class,String.class},scope,query,offset,result);}
@@ -2664,8 +2828,61 @@ public class CodexAssistant extends StarMacro {
         }
     }
 
-    /** Assess before finalizing, so a correctable missing postcondition can return
-     * to the same selected planner without another user confirmation. */
+    static boolean meshDispatchPoint(Map<?,?> plan) {
+        if(plan.get("unsupported") instanceof List<?> unsupported && !unsupported.isEmpty())return false;
+        if(plan.get("actions") instanceof List<?> actions && !actions.isEmpty())
+            return actions.size()==1 && actions.get(0) instanceof Map<?,?> action && "run_solver".equals(action.get("type"));
+        if(plan.get("changes") instanceof List<?> changes && !changes.isEmpty())return false;
+        String message=String.valueOf(plan.containsKey("question")?plan.get("question"):plan.get("reply"));
+        if(plan.containsKey("question") || message.matches("(?s).*[？?].*")){
+            if(message.matches("(?is).*(?:坐标|平面|哪|或|尺寸|目标值|毫米|密度|精度|公差|单位|需补充|缺少|which|what size).*"))return false;
+            return message.matches("(?is).*(?:授权|允许|确认|要我|是否|can i|shall i|should i).{0,40}(?:划分|生成|绘制|执行|运行|重划|重建|generate|run|rebuild|regenerate|remesh).{0,14}(?:网格|mesh).*");
+        }
+        return Boolean.TRUE.equals(plan.get("complete")) ||
+            plan.containsKey("reply") && message.matches("(?is).*(?:已(?:经)?(?:完成|更新|保存|设置|配置)|completed|saved|configured).*");
+    }
+
+    static boolean solverDispatchPoint(Map<?,?> plan){
+        for(String key:List.of("changes","actions","unsupported","calls"))
+            if(plan.get(key) instanceof List<?> list && !list.isEmpty())return false;
+        String message=String.valueOf(plan.containsKey("question")?plan.get("question"):plan.getOrDefault("reply",null));
+        if(plan.containsKey("question") || plan.containsKey("reply") && message.matches("(?is).*(?:[？?]|授权|请.{0,4}确认|多少步|几步).*")){
+            // Match a question solely about run length/permission. A question
+            // about e.g. a plane, report or physical timestep still needs an answer.
+            String rest=message.toLowerCase(java.util.Locale.ROOT)
+                .replaceAll("(?:请问|请确认|请提供|请给出|请指定|请告知|请问|您|你|是否|允许|授权|可否|确认|需要|希望|同意|请|要我|可以|让我|确定|本次|这次|本轮|先|一共|总共|求解器|求解|迭代|计算|试算|运行|启动|稳态|执行|开始|测试|步数|迭代数|多少|几|例如|比如|如|为|是|的|个|次|步|吗|呢|应该|建议|默认)","")
+                .replaceAll("\\b(?:how many|what|number|of|which|steps?|iterations?|should|shall|may|can|you|i|we|the|to|me|a|for|confirm|authorize|run|solve|solver|please|e\\.g\\.)\\b","")
+                .replaceAll("[0-9，,。.:：；;？！!?（）()、\\s]+","");
+            return rest.isEmpty() && message.matches("(?is).*(?:求解|迭代|试算|步|iterations?|steps?|solver|solve).*");
+        }
+        if(plan.containsKey("reply"))return message.matches("(?is).*(?:已(?:经)?(?:完成|更新|保存|设置|配置)|completed|saved|configured).*");
+        return plan.get("complete") instanceof Boolean;
+    }
+
+    static boolean usesExistingMesh(Map<?,?> proposed, Map<?,?> owner, String goal) {
+        if(!"create_volume_mesh".equals(proposed.get("type")))return false;
+        if(goal.matches("(?is).*(?:(?:创建|新建|另建|添加|新增|替换|更换).{0,15}(?:操作|策略|网格器)|(?:create|add|replace).{0,18}(?:operation|another|new|strategy|mesher)).*"))return false;
+        Object id=proposed.get("id"),name=proposed.get("name");
+        if(name instanceof String label && !label.isBlank() && !label.equals(owner.get("name")))return false;
+        return owner.get("id").equals(id) || owner.get("name").equals(name);
+    }
+
+    private String pendingMeshPlan(long request)throws Exception {return pendingMeshPlan(request,null,"");}
+    private String pendingMeshPlan(long request,Map<?,?> proposedCreation,String goal)throws Exception {
+        String value;
+        try{value=String.valueOf(engineOnUi(request,"pendingMeshContinuation",new Class<?>[0]));}
+        catch(NoSuchMethodException legacy){return "";}
+        var pending=requireObject(parseJson(value),"mesh continuation").get("operations");
+        if(!(pending instanceof List<?> list) || list.isEmpty())return "";
+        Map<?,?> owner=requireObject(list.get(0),"changed mesh operation");
+        if(proposedCreation!=null && (list.size()!=1 || !usesExistingMesh(proposedCreation,owner,goal)))return "";
+        Map<String,Object> action=Map.of("type","execute_mesh","id",owner.get("id"),"expected_state",owner.get("expected_state"),
+            "reason","按本任务要求更新待划分的网格“"+owner.get("name")+"”。");
+        return jsonValue(Map.of("actions",List.of(action),"changes",List.of(),"unsupported",List.of(),
+            "complete",false,"explanation","执行已修改参数对应的待更新网格，然后核对其余任务。"));
+    }
+
+    /** Assess before finalizing so a correctable missing postcondition can return to the selected planner. */
     private String verifiedCompletionFeedback(long request)throws Exception {
         String result;
         showProgressPhase(request,"独立核对实际配置是否满足本轮要求…");
@@ -2676,6 +2893,52 @@ public class CodexAssistant extends StarMacro {
         engineCall("recordInspection",new Class<?>[]{String.class,String.class,int.class,String.class},"verified_completion","*",0,result);
         showProgressPhase(request,"实际读回发现未完成项，交给所选模型修正…");
         return clipToolData(result,18000);
+    }
+
+    static boolean onlyBoundedSolveAndReadback(String message){
+        // Close only after a native saved receipt. Anything outside this narrow
+        // vocabulary (e.g. forces, y+, a convergence test) stays with the planner.
+        String text=message.toLowerCase(java.util.Locale.ROOT);
+        if(!text.matches("(?s).*(?:运行|求解|迭代|续算|run|solve|continue).*"))return false;
+        String remaining=text.replaceAll("(?:计算步数|迭代数|迭代步数|步数|流动|求解|运行|续算|迭代|保存|核对|核查|检查|汇报|报告|实际|追加|继续|末步|末值|残差|从|续至|至|到|第|再|仅|只|请|并|和|及|后|步|次|个)","")
+            .replaceAll("\\b(?:run|solve|continue|flow|cfd|for|from|to|through|until|more|additional|iterations?|steps?|and|then|save|check|verify|report|the|final|residuals?|count)\\b","")
+            .replaceAll("[0-9零〇一二两三四五六七八九十百千万，,。.;；、\\s]+","");
+        return remaining.isEmpty();
+    }
+
+    /** Match a bounded continuation followed by a read of existing, sampled reports and interface coverage. */
+    static boolean coveredSolveReadback(String message,Map<?,?> receipt){
+        if(onlyBoundedSolveAndReadback(message))return true;
+        if(!(receipt.get("report_values") instanceof List<?> values)||values.isEmpty())return false;
+        String[] parts=message.split("(?i)[。；;.]\\s*(?=(?:请)?(?:报告|汇报|列出|读回|report\\b|list\\b))",2);
+        if(parts.length!=2)return false;
+        // Qualify the run by the current case, without accepting edits or another operation in that phrase.
+        String run=parts[0].replaceFirst("^(?:请)?(?:从|在)(?:当前|现有)[\\p{L}\\p{N}_ -]{0,32}?(?=继续(?:求解|运行)|续算)","");
+        if(parts[0].matches("(?is).*(?:更改|修改|更换|创建|设置|配置|删除|导出|重划|重建|切换|改变|监测|评估|比较|分析|绘制|计算|change|create|set |remesh|export).*")||!onlyBoundedSolveAndReadback(run))return false;
+        String fields=parts[1];
+        boolean found=false;
+        for(Object row:values){
+            if(!(row instanceof Map<?,?> report)||!(report.get("name") instanceof String name)||name.isBlank()
+                ||!(report.get("value") instanceof Number value)||!Double.isFinite(value.doubleValue())
+                ||Math.abs(value.doubleValue())==Double.MAX_VALUE||!(report.get("unit") instanceof String))return false;
+            String rest=fields.replaceAll("(?<![A-Za-z0-9_])(?:(?i:推力|扭矩|力矩|thrust|torque)\\s*)?"+java.util.regex.Pattern.quote(name)+"(?![A-Za-z0-9_])"," ");
+            found|=!rest.equals(fields);
+            fields=rest;
+        }
+        if(!found)return false;
+        if(fields.matches("(?is).*(?:界面|interface).*")){
+            if(!(receipt.get("numerical_diagnostics") instanceof Map<?,?> diag)
+                ||!(diag.get("internal_interfaces") instanceof List<?> matches)||matches.isEmpty())return false;
+            for(Object raw:matches){
+                if(!(raw instanceof Map<?,?> entry))return false;
+                for(String key:List.of("side0_percent","side1_percent"))if(!(entry.get(key) instanceof Number v)||!Double.isFinite(v.doubleValue()))return false;
+            }
+        }
+        fields=fields.toLowerCase(java.util.Locale.ROOT)
+            .replaceAll("实际迭代数|迭代步数|转静界面|界面|匹配率|覆盖率|两侧|报告|汇报|列出|读回|已有|末步|数值|单位|残差|以及|和|与|及|的|请","")
+            .replaceAll("\\b(?:report|list|read|the|actual|existing|final|iterations?|count|and|interface|match|matching|coverage|percentages?|both|sides|values?|units?|residuals?)\\b","")
+            .replaceAll("[\\s，,、。.;；()（）]+","");
+        return fields.isEmpty();
     }
 
     private String verifiedTransactionClosure(long request)throws Exception{
@@ -2718,6 +2981,7 @@ public class CodexAssistant extends StarMacro {
         long request=++requestGeneration;setBusy(true,"正在读取可写配置（非求解进度）…");beginLiveReply("GoStar","正在读取当前仿真配置；读取完成后交给所选模型规划…");
         Thread worker=requestWorker(captureRequestRoute(request,useApi,url,selectedModel,key), () -> {
             StringBuilder summary=new StringBuilder();
+            String failureDetail="";
             try {
                 verifyRequestRoute();
                 showProgressPhase(request,"正在建立本次任务报告及目标目录…");long initializationStarted=System.nanoTime();
@@ -2736,7 +3000,9 @@ public class CodexAssistant extends StarMacro {
                 }
                 String geometryFacts=null,recommendationFacts=null,completionFeedback="",factReconciliationFeedback="";
                 int completionRepairs=0,factReconciliations=0;
-                for(int stage=0;stage<64;stage++) {
+                boolean checkedSavedExternalQuestion=false;
+                String queuedMesh="";
+                planningStages: for(int stage=0;stage<64;stage++) {
                     showProgressPhase(request,"配置阶段 "+(stage+1)+"/64：读取与规划…");
                     String response;
                     String task="",full="";
@@ -2757,32 +3023,108 @@ public class CodexAssistant extends StarMacro {
                     String actualReadiness=String.valueOf(engineCall("readiness",new Class<?>[0]));recordPlanningPhase("readiness",stage+1,readinessStarted);
                     showProgressPhase(request,"读取动作对象、依赖及当前状态…");long catalogStarted=System.nanoTime();
                     discovered=refreshPlanningCatalog(request);catalog=(String)engineOnUi(request,"initialCatalog",new Class<?>[]{String.class},instruction);recordPlanningPhase("action_catalog",stage+1,catalogStarted);
-                    task="你是STAR配置规划器。此入口接收所有非明确只读的用户消息，不代表每条消息都授权修改。先结合当前消息、历史用户目标和实际已执行记录判断意图；只有明确要求修改/执行或补充尚未完成任务所需条件时才能输出changes/actions。若只是聊天、查询或无法确定修改对象，输出空changes/actions并简短回答或询问；不得自行延伸任务。目标已完成且无新变更时返回complete=true且空操作，不重新应用倍率、不重跑已完成网格。历史仅用于解析指代和保留约束，不是重复执行历史任务的授权。"
-                        +"在符合请求和动作适用范围时，优先使用完整受检事务prepare_external_aero（新建）、repair_external_aero（已有/残留外流链）、configure_physics_profile、configure_flow_conditions，把依赖闭合在原生执行器完成，避免逐开关规划。repair_external_aero是公开的既有链修复入口：内部更新外域、执行布尔、拆分已有外面、重配区域/边界，并补建缺失区域或网格；普通修正可复用现有链，不要求先清空旧区域/网格/布尔。若当前用户明确要求删除现有流体区域并重建或按上一步继续，优先选择公开repair_external_aero并设置recreate_region=true，由同一原生事务解除该区域及其边界的真实静态引用、删除旧区域、重建新区域；只针对实时匹配的该外流链，保留原始CAD和无关对象。这个flag默认false，普通修复不得自行设true。只有actual.region_recreation中旧ID真实消失及新Region不同ID的受检回执，才作为该事务的删除证明；普通repair复用更新不能冒充删除。无需为了该完整事务先逐个删除边界、网格、布尔或物理模型，也不能把仅包含关系误判成删除阻断。目标超出该事务范围时仍用公开通用删除动作和真实依赖核对。参数仍全部由你按用户要求、实时数据和真实签名选择。仅改一个现有边界或数值时用对应普通动作，不扩大为完整重配。所需参数已在推荐或库存中时直接生成动作。配置任务不能用‘还需要先启用SA/壁面处理’加空操作结束。"
-                        +"explanation用简短中文说明结果或一个必要问题，不超过200字，不输出代码、JSON或内部ID。用户明确的模型、来流、对称条件及执行授权在未被修改时继续有效，本轮明确变更的目标优先于旧条件；从A切换为B时A是旧值、B才是目标，不能继续把A列为要求。不能让用户复述固定授权句。单纯表面分类或边界分配可用split_surfaces、create_boundary，不以删除布尔、区域和网格为前置步骤。清理已有空边界可使用cleanup_empty_boundaries，目标为实际Region，不需要删除区域或重划网格；无几何选面不等于无网格面，按原生清理回执报告实际删除与保留原因。split_surfaces仅按给定角度拆分当前已有表面，不能裁切几何或凭空生成一个对称平面；若外域几何边界不在要求平面上，应先通过支持的域更新或修复事务纠正真实几何。拆分只选当前外域面；布尔拥有输出属于正常关系，不是删除或权限问题。只按实时工具证据解释失败，不把旧失败报告当当前限制。用户补充条件后直接继续已授权任务，纠正条件以最新消息为准；用户要求重做/修正时可清理该目标的旧派生对象再重建，保留原始导入几何和无关对象。已有链的完整修复可选择repair_external_aero，由事务处理其依赖；普通修复复用旧区域，当前明确删除后重建则由模型选择recreate_region=true取得原生删除及新建回执。局部尺寸更新可选择update_block并按dirty生产者顺序更新下游。只有用户明确要求删除或实时依赖证明必须删除时，才按公开动作和真实引用进行必要清理，不能把‘重做’误解为无条件清空所有派生对象。只修改达到目标所需的配置，不要做无关优化；只询问当前步骤不可缺少且尚未授权选择的信息；用户要求经验推荐时自行选择并披露可选网格参数，不能把所有可选设置都当成阻断项。先前用户明确确认的条件继续有效；不要要求重复确认。缺少求解工况不应阻断已经具备条件的几何创建。不猜用户未给定的来流物理工况。用户要求合适的域/网格时可选择并披露工程建议，但先用inspect geometry读取尺寸；流向和对称面的方向/位置不可由包围盒单独确定，未知时集中询问。缺来流工况不等于不能建域；只完成当前具备条件的阶段。不要凭空认定根部不应加密或固定使用速度入口/压力出口；边界和近壁网格取决于具体流动模型。"
-                        +"说明必须区分设置、网格执行和求解验证。没有实际求解及壁面读数时不得声称实际或初始y+已达到目标。经验估算需披露参考长度、物性、摩擦关联及首层全厚；工况写入必须逐项完成来流/初始值、材料和边界，不能只写棱柱就声称整个工况完成。局部棱柱控制用limit_prisms_to_surfaces或create_mesh_control/configure_surface_prisms；这些能力以当前目录为准，不能沿用旧聊天的不支持结论。目录来自当前STAR API，可用 inspect scope=writable 分页查ID/旧值/选项；其他inspect核对模型事实。"
-                        +"每轮actions最多一个，必须使用字段type、id、expected_state、reason，禁止action/operation_id/iterations等自造键。invoke_api例外使用api_object/api_read返回的对象ref和该属性expected_state，不能借用operations令牌；必须先查其真实contract。run_solver用steps整数，execute_mesh用真实网格id；完整签名未知先inspect action_help，照该动作的真实必填字段和target类型填写。id是动作目标；source_part_id等是输入引用，不可将二者混为同一个对象。expected_state必须取该id自身当前读回的state，不能借用来源部件或其他对象的令牌。actions与changes不可混用。只选择本轮目录中的ID；只允许目录明确开放的actions创建对象或执行操作。不要重复已完成且符合目标的修改。checked_data只能来自真实工具返回，禁止在模型回答中编造检查记录或将未派发的calls描述成已执行。"
-                        +"choices的键是允许值；标量可用有限数值或STAR表达式字符串，矢量用完整数组或表达式；开关用JSON布尔值。"
-                        +"unit必须原样匹配，需换算时把目标值换算到该单位；expected_value必须是实际读数。"
-                        +"结构变更（模型启停、边界类型、取值方法、选项、开关）每轮最多一项，刷新后下一轮继续设置其参数。"
-                        +"一次最多80项；每项有非空reason。若所需模型不在候选列表，检查required/optional依赖，不能编造ID。"
-                        +"仅输出协议规定的单个JSON：需要读取就填calls，需要写结构就填actions，需要写参数就填changes，缺少必要条件就填具体unsupported。禁止只有未来计划文字而没有实际接口调用。"
-                        +"只有目标已完成或本轮非结构修改足以完成时complete=true。普通结构修改必须complete=false；prepare_external_aero、repair_external_aero等完整受检事务可在真实读回并完成其余明确要求后结束。"
-                        +"无法执行的目标及缺失工程条件逐项填unsupported，不能以部分执行冒充全部完成。"
-                        +"\n<goal>"+instruction+"</goal>\n<prior_user_directives>"+priorUserDirectives+"</prior_user_directives>\n历史原始用户指令中的几何类型、对称面、来流等条件在当前消息未更改时继续作为约束；只覆盖明确冲突的旧值，不因当前消息只提高度或尺寸就忘记半模/对称面。历史助手猜测、建议或未执行方案不能取代这些用户条件。历史指令只保留约束、解析指代，不授权重做已完成步骤。\n<conversation_history>"+clipToolData(prior,6000)+"</conversation_history>"
+                    task="本轮要求优先。用历史理解对象、省略和修正，历史计划与已完成动作都不自动重放。"
+                        +"如果当前仅询问可行性或原因，就回答问题。要求修改且对象、参数齐全时直接发起原生操作。"
+                        +"修改网格参数后，同一任务继续执行实际所属且待更新的网格；用户指定只配置或暂不重划时止于设置。已要求气动仿真计算包含生成必需体网格，不要为已授权的划网格再提问。依赖和参数从当前目录或签名取得，写入后用实际回执回答。具体的工程设置以本轮目标和内置技能为准。"
+                        +"\n<goal>"+instruction+"</goal>\n<prior_user_directives>"+priorUserDirectives+"</prior_user_directives>"
+                        +"\n<conversation_history>"+clipToolData(prior,6000)+"</conversation_history>"
                         +"\n<applied>"+clipToolData(done,8000)+"</applied>\n<capabilities>"+clipToolData(discovered,9000)+"</capabilities>\n<catalog>"+clipToolData(catalog,24000)+"</catalog>";
-                    full=task+"\n<engineering_recommendations>"+clipToolData(String.valueOf(recommendationFacts),10000)+"</engineering_recommendations><case_readiness>"+clipToolData(actualReadiness,14000)+"</case_readiness>\n<help>"+clipToolData(knowledge,8000)+"</help>\n<geometry_facts>"+(geometryFacts==null?"本任务未自动测量；可以用geometry/surfaces/section查询。":clipToolData(geometryFacts,16000))+"</geometry_facts>";
-                    full+="\n已取得的事实直接使用；相互独立的非结构数值在一个changes数组批量写入，不要每个数值请求一次规划。边界类型、模型切换等结构项仍逐项执行并刷新。没有新证据时不要反复开关相同参数、重建相同网格或更改策略碰运气。网格器失败不等于确认CAD损坏；坐标必须按X/Y/Z分别读取，z最小值不能当y。没有几何修复接口时应如实说明边界，不通过随意切换参数冒充修复。";
+                    full=task+"\n<engineering_recommendations>"+clipToolData(String.valueOf(recommendationFacts),10000)+"</engineering_recommendations><case_readiness>"+clipToolData(actualReadiness,14000)+"</case_readiness>"
+                        +"\n<help>"+clipToolData(knowledge,8000)+"</help>\n<geometry_facts>"+(geometryFacts==null?"按需查询":clipToolData(geometryFacts,16000))+"</geometry_facts>"
+                        +"\n<current_user_message>"+userMessage+"</current_user_message>";
                     if(!completionFeedback.isEmpty())full+="\n<verified_completion_feedback>"+completionFeedback+"</verified_completion_feedback>\n上一方案的完成声明尚未通过实际读回，本任务仍在处理。请针对这些真实缺项使用当前目录/完整动作签名形成修正；不要重复已保存且仍符合目标的操作。若缺项无法用公开接口处理，给出具体unsupported，不能只用complete=true或空操作掩盖。";
                     if(!factReconciliationFeedback.isEmpty())full+="\n<verified_fact_reconciliation>"+factReconciliationFeedback+"</verified_fact_reconciliation>\n请仅核对反馈明确指出的事实或协议前提：原生已确认删除的精确旧ID不能再当作待删或仍受阻对象；单action每轮是响应格式，已有自动阶段循环，不是新增授权限制。不要撤回用户已给定的目标；真实的其他权限限制、能力缺口和必要输入缺失仍应如实说明。下一步动作仍须由你使用当前接口选择，本提示不自动执行或扩大范围。";
-                    response=askConfigurationModel(useApi,url,selectedModel,key,full,request);
-                    if(missingGeometryPlan(response))response=askConfigurationModel(useApi,url,selectedModel,key,full+"\n<unexecuted_plan>"+response+"</unexecuted_plan>\n刚才仅说明需要读取，未调用工具。geometry_facts为已完成的真实读取：直接使用其X/Y/Z；缺具体面时调用scope=surfaces，缺翼根跨度时按用户已确认的截面调用section。读取不需另外授权。现在完成必要查询，再给可执行方案或实际读取失败的原因；不要再次把可查询内容交回用户。",request);
+                    boolean consult=feasibilityOnly(userMessage);
+                    if(consult)full+="\n<turn_mode>feasibility</turn_mode> 当前问题是此仿真能否做该操作。根据对象和已注册接口给出结论和适用条件。未来执行所需的位移或数值暂不需要。返回 reply 或先调用只读查询。";
+                    response=queuedMesh.isEmpty()?askConfigurationModel(useApi,url,selectedModel,key,full,request):queuedMesh;
+                    queuedMesh="";
                     String preview="";
+                    Map<String,Integer> answeredQuestions=new LinkedHashMap<>();
                     for(int retry=0;retry<4;retry++) {
+                        Map<?,?> turnReply=requireObject(parseJson(planJson(response)),"对话结果");
+                        Map<?,?> creation=turnReply.get("actions") instanceof List<?> actions && actions.size()==1
+                            && actions.get(0) instanceof Map<?,?> first && "create_volume_mesh".equals(first.get("type"))
+                            && (!(turnReply.get("changes") instanceof List<?> changes)||changes.isEmpty())
+                            && (!(turnReply.get("unsupported") instanceof List<?> outstanding)||outstanding.isEmpty())?first:null;
+                        if(!consult && (meshDispatchPoint(turnReply)||creation!=null)){
+                            String pending=pendingMeshPlan(request,creation,instruction);
+                            if(!pending.isEmpty()){
+                                response=pending;
+                                turnReply=requireObject(parseJson(response),"mesh continuation");
+                            }
+                        }
+                        if(!consult && solverDispatchPoint(turnReply)){
+                            String pending="";
+                            try{pending=String.valueOf(engineOnUi(request,"pendingSolverContinuation",new Class<?>[0]));}
+                            catch(NoSuchMethodException legacy){ /* older bridges defer to the planner */ }
+                            if(!pending.isBlank()){response=pending;turnReply=requireObject(parseJson(response),"solver continuation");}
+                        }
+                        if(turnReply.containsKey("question") || turnReply.containsKey("reply")){
+                            boolean asking=turnReply.containsKey("question");
+                            if(asking && consult && retry==0){
+                                response=askConfigurationModel(useApi,url,selectedModel,key,full+"\n当前是可行性咨询。执行时才需要的数值请用一句话说明，先给出基于当前目录的可行性结论，用 reply 返回。",request);
+                                continue;
+                            }
+                            String message=(String)turnReply.get(asking?"question":"reply");
+                            if(!consult && (asking || message.matches("(?is).*(?:[?？]|请确认|请授权|是否授权|请提供|请给出).*"))){
+                                String guidance=measuredSymmetryAnswer(message,recommendationFacts);
+                                if(guidance.isBlank()&&recommendationFacts!=null&&!readOnlyRequest(instruction)&&!feasibilityOnly(instruction)){
+                                    Object facts=parseJson(recommendationFacts);
+                                    if(facts instanceof Map<?,?> measured)guidance=RoutineEngineeringDefaults.answer(message,instruction,measured);
+                                }
+                                if(guidance.isBlank())guidance=routineRunQuestion(message,instruction,actualReadiness);
+                                if(!guidance.isBlank()){
+                                    int times=answeredQuestions.merge(guidance,1,Integer::sum);
+                                    if(times>2 || answeredQuestions.size()>4)throw new IOException("模型仍在重复确认，尚未执行下一步。"+guidance);
+                                    full+="\n本轮已确认："+guidance+" 请直接提交下一项可验证的操作。";
+                                    response=askConfigurationModel(useApi,url,selectedModel,key,full,request);
+                                    retry--; // Answered questions do not consume a native action's validation retries.
+                                    continue;
+                                }
+                            }
+                            if(asking&&!consult&&!checkedSavedExternalQuestion&&retry<3){
+                                String evidence="";
+                                try{evidence=String.valueOf(engineOnUi(request,"savedExternalClarificationEvidence",new Class<?>[0]));}
+                                catch(NoSuchMethodException olderBridge){ /* No fresh evidence on older bridges. */ }
+                                if(!evidence.isBlank()){
+                                    checkedSavedExternalQuestion=true;
+                                    engineCall("recordInspection",new Class<?>[]{String.class,String.class,int.class,String.class},
+                                        "saved_external_question_check","verified settings",0,evidence);
+                                    response=askConfigurationModel(useApi,url,selectedModel,key,full+
+                                        "\n<verified_external_settings>"+clipToolData(evidence,10000)+"</verified_external_settings>"+
+                                        "\n你拟询问："+message+"。先对照用户明确给出的方向和数值与这次 STAR 重新核对的配置。Lab 速度分量依次为 X、Y、Z，几何的长轴不是用户指定的来流方向；面控制按实际作用面核对。已给且已写入的参数无需再次确认。全部请求已完成就返回 complete=true 和空操作。仍缺少真实决定时返回具体问题，不重划已有网格。",request);
+                                    continue;
+                                }
+                            }
+                            engineOnUi(request,"conversationReply",new Class<?>[]{String.class,boolean.class},message,asking);
+                            break planningStages;
+                        }
                         try { if(repeatsExistingAuthorization(response,instruction))throw new IOException("用户已明确授权当前目标，请依据现有授权继续；不能要求重复授权或固定措辞。原始CAD删除仍须点名，不得扩大范围。");showProgressPhase(request,"校验模型方案与当前对象状态…");long previewStarted=System.nanoTime();preview=(String)engineOnUi(request,"preview",new Class<?>[]{String.class},response);recordPlanningPhase("plan_preview",stage+1,previewStarted);break; }
                         catch(Exception error) {
                             try{String rejection="stage="+(stage+1)+"\nattempt="+(retry+1)+"\nreason="+rootMessage(error)+"\nrejected_plan="+clipToolData(response,16000);if(!key.isEmpty())rejection=rejection.replace(key,"[已隐藏密钥]");engineCall("recordInspection",new Class<?>[]{String.class,String.class,int.class,String.class},"preflight_rejection","stage:"+(stage+1)+"/attempt:"+(retry+1),retry+1,clipToolData(rejection,24000));}catch(Exception ignored){ /* Preserve the original rejection. */ }
-                            if(rootMessage(error).contains("本次请求已执行求解，不自动追加步数")){
+                            String gateMessage=rootMessage(error);
+                            if((gateMessage.contains("未读到已有解场或初始化状态") || gateMessage.contains("未读到可采样的解场")) &&
+                                    userMessage.matches("(?is).*(?:不要迭代|不要运行|不求解|不启动求解|保持当前迭代|existing solution only|do not (?:run|solve|iterate)).*"))
+                                throw new IOException(gateMessage);
+                            if(gateMessage.startsWith("需要补充位移：")){
+                                engineOnUi(request,"conversationReply",new Class<?>[]{String.class,boolean.class},gateMessage.substring("需要补充位移：".length()),true);
+                                break planningStages;
+                            }
+                            if(gateMessage.contains("体网格一致性检查未通过") && userMessage.matches("(?is).*(?:只(?:运行|求解)|仅(?:运行|求解)|(?:保留|保持)[^。；\\n]{0,60}网格|(?:不重划|不要重划|不修改网格)|(?:only (?:run|solve)|keep (?:the )?(?:existing )?mesh)).*")){
+                                int details=gateMessage.indexOf("。实际读数：");
+                                String cause=details>=0?gateMessage.substring(0,details):gateMessage;
+                                throw new IOException(cause+"。已保留用户指定的网格。详细读数见任务报告。");
+                            }
+                            if(gateMessage.contains("目标位置与另一旋转圆柱重叠") && (response.contains("translate_rotor_group") || instruction.matches("(?is).*(只移动|只把|仅移动|只挪|only move).*")))
+                                throw new IOException(gateMessage);
+                            if(gateMessage.contains("本次请求已执行求解，不自动追加步数")){
+                                String evidence=String.valueOf(engineOnUi(request,"savedSolveEvidence",new Class<?>[0]));
+                                if(retry<2&&!evidence.isBlank()){
+                                    engineCall("recordInspection",new Class<?>[]{String.class,String.class,int.class,String.class},"saved_solver_receipt","current_turn",retry+1,evidence);
+                                    response=askConfigurationModel(useApi,url,selectedModel,key,full+"\n当前请求的求解已经派发，保存的真实回执为 "+evidence+
+                                        "。不要再次返回run_solver。如果已满足本轮所要求的步数和其余事项，返回complete=true和空操作；若有未完成项，只处理其他受委托事项。",request);
+                                    continue;
+                                }
                                 response="{\"explanation\":\"本次授权的有限步求解已经执行并保存，已跳过模型重复提交的求解指令。数值收敛及其他未验证事项仍需检查，未自动追加计算。\",\"complete\":false,\"unsupported\":[\"本次步数已执行；其余检查未据此认定全部完成\"],\"actions\":[],\"changes\":[]}";
                                 preview="";break;
                             }
@@ -2808,12 +3150,12 @@ public class CodexAssistant extends StarMacro {
                             full=replacePlanningContext(full,"geometry_facts",String.valueOf(engineCall("geometryContext",new Class<?>[0])));
                             full=replacePlanningContext(full,"case_readiness",String.valueOf(engineCall("readiness",new Class<?>[0])));recordPlanningPhase("validation_context",stage+1,retryReadStarted);
                             String realActionHelp=validationActionHelp(response,request);
-                            response=askConfigurationModel(useApi,url,selectedModel,key,full+realActionHelp+"\n<rejected_plan>"+response+"</rejected_plan>\n方案预检失败（未写入），目录与状态已重新读取。必须使用目标对象自己的新state令牌/旧值，按verified_action_help真实签名修正并自动继续。上次响应及其中自行编造的checked_data不是工具证据。不要反复要求授权或重放已保存步骤。被拒方案中的前提不是事实；普通修正若可原生闭合依赖，不要无故清空旧链；但用户明确要求的删除必须真实执行：可由repair_external_aero recreate_region=true事务提供实际删除并重建回执，或选择合法普通删除动作；普通repair复用不能替代删除回执。不能提交目标不支持的删除动作："+rootMessage(error),request);
+                            response=askConfigurationModel(useApi,url,selectedModel,key,full+realActionHelp+"\n<rejected_plan>"+response+"</rejected_plan>\n方案预检失败（未写入），目录与状态已重新读取。按此动作真实签名和目标最新状态修正方案，遵守用户原定对象、数值及操作范围。仅缺少用户决定的信息时返回 question。已经保存的步骤见回执。原生拒绝原因："+rootMessage(error),request);
                         }
                     }
                     Map<?,?> parsed=requireObject(parseJson(planJson(response)),"方案");
                     String explanation=String.valueOf(parsed.getOrDefault("explanation",null));
-                    Object unsupported=parsed.get("unsupported");
+                    Object unsupported=parsed.containsKey("unsupported")?parsed.get("unsupported"):List.of();
                     boolean incomplete=!Boolean.TRUE.equals(parsed.get("complete"))
                         || !(unsupported instanceof List) || !((List<?>)unsupported).isEmpty();
                     String completion=explanation+(unsupported instanceof List && ((List<?>)unsupported).isEmpty() ? "" : "\n待处理："+String.valueOf(unsupported));
@@ -2827,8 +3169,7 @@ public class CodexAssistant extends StarMacro {
                             String feedback=verifiedCompletionFeedback(request);
                             if(!feedback.isEmpty()){completionFeedback=feedback;completionRepairs++;planningInspectionCache.clear();continue;}
                         }
-                        if(!readOnlyRequest(instruction)&&missingGeometryPlan(response))completion="插件已提供几何及端面坐标查询，模型仍未形成可执行方案，本轮未继续写入。实际读数、读取失败原因（若有）和未执行方案见详情。";
-                        Map<?,?> result=(Map<?,?>)engineOnUi(request,"finish",new Class<?>[]{String.class,boolean.class},completion,incomplete);
+                        Map<?,?> result=(Map<?,?>)engineOnUi(request,incomplete?"finishUnplanned":"finish",new Class<?>[]{String.class,boolean.class},completion,incomplete);
                         summary.append(result.get("summary")).append("\n报告：").append(result.get("report"));break;
                     }
                     final String previewText=preview;
@@ -2848,6 +3189,24 @@ public class CodexAssistant extends StarMacro {
                     summary.append(applied.get("summary")).append("\n");
                     lastDetails=preview+"\n\n"+applied.get("summary")+"\n报告："+applied.get("report");
                     if(Boolean.TRUE.equals(applied.get("failed")))break;
+                    if(Boolean.TRUE.equals(applied.get("verified_requested_translation"))){
+                        engineOnUi(request,"finish",new Class<?>[]{String.class,boolean.class},"已按指定方向和距离移动所选组件，原生坐标已读回且已保存。",false);
+                        break;
+                    }
+                    if(Boolean.TRUE.equals(applied.get("progress"))
+                            && parsed.get("actions") instanceof List<?> actions && actions.size()==1
+                            && actions.get(0) instanceof Map<?,?> action && "run_solver".equals(action.get("type"))){
+                        String proof=applied.get("saved_solve_evidence") instanceof String text?text:"";
+                        if(!proof.isBlank() && parseJson(proof) instanceof Map<?,?> receipt
+                                && Boolean.TRUE.equals(receipt.get("completed_requested_steps")) && coveredSolveReadback(userMessage,receipt)
+                                && receipt.get("numerical_diagnostics") instanceof Map<?,?> diagnostics
+                                && Boolean.FALSE.equals(diagnostics.get("requires_review"))
+                                && diagnostics.get("residuals") instanceof Map<?,?> readings && !readings.isEmpty()
+                                && diagnostics.get("unavailable") instanceof List<?> missing && missing.isEmpty()){
+                            engineOnUi(request,"finish",new Class<?>[]{String.class,boolean.class},"已保存指定步数及实际残差读数。",false);
+                            break;
+                        }
+                    }
                     if(Boolean.TRUE.equals(applied.get("progress"))){planningNoProgressCalls=0;completionFeedback="";factReconciliationFeedback="";
                         showProgressPhase(request,"核验已保存事务是否完整覆盖本轮目标…");long closureStarted=System.nanoTime();
                         String certified=verifiedTransactionClosure(request);recordPlanningPhase("transaction_closure",stage+1,closureStarted);
@@ -2855,6 +3214,10 @@ public class CodexAssistant extends StarMacro {
                             Map<?,?> result=(Map<?,?>)engineOnUi(request,"finish",new Class<?>[]{String.class,boolean.class},"本轮外流场事务已保存，当前几何、边界、工况及明确要求的网格执行已逐项原生读回，完整覆盖本轮已识别配置目标。实际y+与CFD数值收敛未据此认定；完整证据见任务报告。",false);
                             summary.append("\n原生目标闭合核验已保存：").append(result.get("report"));break;
                         }
+                    }
+                    if(Boolean.TRUE.equals(applied.get("progress")) && !incomplete && !consult){
+                        queuedMesh=pendingMeshPlan(request);
+                        if(!queuedMesh.isEmpty())continue;
                     }
                     if((Boolean.TRUE.equals(applied.get("skipped"))&&Boolean.TRUE.equals(parsed.get("complete"))||!Boolean.TRUE.equals(applied.get("continue")))
                             && (Boolean.TRUE.equals(parsed.get("complete")) || !(unsupported instanceof List) || !((List<?>)unsupported).isEmpty())) {
@@ -2872,7 +3235,8 @@ public class CodexAssistant extends StarMacro {
                     }
                 }
             } catch(Exception error) {
-                summary.append("配置任务停止：").append(rootMessage(error));
+                failureDetail="配置任务停止："+rootMessage(error);
+                summary.append(failureDetail);
                 if(request==requestGeneration&&initializedConfigurationTaskGeneration==request)try {
                     Map<?,?> result=(Map<?,?>)engineOnUi(request,"finish",new Class<?>[]{String.class,boolean.class},"配置任务停止："+rootMessage(error),true);
                     summary.append("\n报告：").append(result.get("report"));
@@ -2881,7 +3245,7 @@ public class CodexAssistant extends StarMacro {
             boolean ownsTask=initializedConfigurationTaskGeneration==request;
             String status=ownsTask?"未知":"未初始化";if(ownsTask)try{status=String.valueOf(engineOnUi(request,"taskStatus",new Class<?>[0]));}catch(Exception ignored){}
             final String outcome=status;
-            String concise=ownsTask?"任务未能完成，请打开任务报告查看原因。":"本次任务报告未能初始化，未继续规划或修改。请查看详情中的具体原因。";
+            String concise=failureDetail.isBlank()?"无法读取本轮执行回执，尚未确认修改是否保存。":userFacingMessage(failureDetail);
             if(ownsTask)try{concise=String.valueOf(engineOnUi(request,"chatSummary",new Class<?>[0]));}catch(Exception ignored){}
             String details=summary.toString();if(ownsTask)try{details=String.valueOf(engineOnUi(request,"latestReport",new Class<?>[0]));}catch(Exception ignored){}
             final String currentDetails=details;
@@ -2889,9 +3253,9 @@ public class CodexAssistant extends StarMacro {
             SwingUtilities.invokeLater(() -> {
                 if(request!=requestGeneration || !uiAvailable())return;
                 lastDetails=currentDetails;
-                pendingConfigurationGoal=cancelledModelGeneration==request?"":outcome.equals("incomplete")?instruction:"";
-                lastExecutionStatus="配置任务结束，状态="+outcome+"；只有任务报告中 status=saved 的项目已写入保存，没有后台自动执行队列。";
-                finishLiveReply(result);history.add(new String[]{userMessage,result});refreshContext();setBusy(false,"配置任务结束，请查看执行报告");
+                pendingConfigurationGoal=cancelledModelGeneration==request?"":outcome.equals("waiting_input")||outcome.equals("incomplete")?instruction:outcome.equals("answered")?pendingConfigurationGoal:"";
+                lastExecutionStatus=userFacingMessage(result);
+                finishLiveReply(result);rememberTurn(new String[]{userMessage,result});refreshContext();setBusy(false,"completed".equals(outcome)?"修改已保存":"本轮已结束");
             });
         },"starccm-advanced-configuration");
         worker.setDaemon(true);worker.start();
@@ -3238,7 +3602,7 @@ public class CodexAssistant extends StarMacro {
                 String success = "已修改 " + targets.size() + " 个参数，并保存到 " + savePath;
                 if (targetLabels.stream().anyMatch(label -> label.startsWith("配置: 网格操作")))
                     success += "\n网格设置已保存；现有网格未重新生成，需重新划网格后这些设置才影响计算网格。";
-                history.add(new String[] { instruction, success });
+                rememberTurn(new String[] { instruction, success });
                 append("系统", success, false);
                 try { Files.deleteIfExists(recoveryBackup); }
                 catch (IOException cleanupError) {
@@ -3414,6 +3778,17 @@ public class CodexAssistant extends StarMacro {
     }
     private static boolean protocolPlanObject(Object value,boolean completeShape){
         if(!(value instanceof Map))return false;Map<?,?> plan=(Map<?,?>)value;
+        if(plan.containsKey("question") || plan.containsKey("reply")){
+            String field=plan.containsKey("question")?"question":"reply";
+            if(!(plan.get(field) instanceof String text) || text.isBlank())return false;
+            for(var entry:plan.entrySet()){
+                if(field.equals(entry.getKey()) || ("explanation".equals(entry.getKey()) && entry.getValue() instanceof String))continue;
+                if("complete".equals(entry.getKey()) && entry.getValue() instanceof Boolean)continue;
+                if(java.util.Set.of("actions","calls","changes","unsupported").contains(entry.getKey()) && entry.getValue() instanceof List<?> items && items.isEmpty())continue;
+                return false;
+            }
+            return true;
+        }
         // The read-only research loop has its own registered tool/evidence schema.
         if(!plan.isEmpty()&&plan.keySet().stream().allMatch(key->java.util.Set.of("calls","evidence").contains(key))&&plan.get("calls") instanceof List&&plan.get("evidence") instanceof List)return true;
         if(plan.keySet().stream().allMatch(key->java.util.Set.of("explanation","changes").contains(key))&&plan.get("explanation") instanceof String&&plan.get("changes") instanceof List&&((List<?>)plan.get("changes")).stream().allMatch(item->item instanceof Map))return true;
@@ -3577,6 +3952,7 @@ public class CodexAssistant extends StarMacro {
     }
 
     private void append(String who, String message, boolean logged) {
+        if("你".equals(who)||"GoStar".equals(who))recordChat("你".equals(who)?"user":"assistant",message);
         insertStyled(who + "  ·  " + LocalTime.now().format(CLOCK) + "\n", headerFor(who));
         String display="你".equals(who)?message:userFacingMessage(message);
         if(!display.equals(message))lastDetails+="\n\n原始消息/诊断：\n"+message;
@@ -3628,8 +4004,46 @@ public class CodexAssistant extends StarMacro {
         }
     }
 
+    /** Return a human-readable causal sentence; the complete exception remains in the report. */
+    static String diagnosticSentence(String raw) {
+        String t=raw.strip().split("(?i)原始错误|。?恢复副本[：:]|。?实际读数[：:]|\\n\\s*(?:at |地址[：:]|Java[：:]|模型[：:])",2)[0];
+        t=t.replaceAll("(?i)(?:Bearer\\s+\\S+|sk-[a-zA-Z0-9_.-]+|https?://\\S+)","")
+            .replaceAll("(?:[a-zA-Z_$][\\w$]*\\.)+[A-Z][\\w$]*(?:Exception|Error)[:：]?\\s*","")
+            .replaceAll("\\b(?:[a-z][a-z0-9_]*\\.){2,}[A-Za-z_$][\\w$]*","目标对象")
+            .replaceAll("(?i)(?:state|method|object):[a-f0-9]{8,}","当前状态")
+            .replaceAll("(?<![\\p{L}\\p{N}])/(?:home|tmp|opt|publicfs[^/]*)/[^\\s，。；]+","所选文件")
+            .replaceAll("(?is)\\{.*|<(?:(?:checked|native|action|model)_.*)|```.*","")
+            .replaceAll("(?m)^\\s*(?:at |Command:|import |package ).*$","")
+            .strip();
+        if(t.contains("Permission denied")||t.contains("AccessDeniedException"))return "当前账户无法访问所选文件或目录。";
+        if(t.contains("No space left on device"))return "磁盘空间不足，无法保存本轮结果。";
+        if(t.matches("(?is).*(?:NoSuchFileException|No such file or directory|FileNotFoundException).*"))return "找不到需要读取的文件或目录。";
+        if(t.contains("expected_state"))return "目标对象的状态与规划时不一致，设置未通过校验。";
+        if(t.matches("(?is).*(?:NullPointerException|Cannot invoke .+ because .+ is null).*"))return "插件未取得操作所需的对象。";
+        t=t.replaceAll("\\b(?:[a-z]+_){1,}[a-z0-9_]+\\b","操作参数").strip();
+        String detail=t.lines().filter(line->!line.isBlank()).findFirst().orElse("").strip();
+        if(detail.matches("(?s).*\\p{IsHan}.*")) {
+            if(detail.length()>155)detail=detail.substring(0,155)+"…";
+            return detail.matches(".*[。！？.!?…]$")?detail:detail+"。";
+        }
+        // Plain STAR English messages can still identify the actual fault. Do not print
+        // arbitrary method signatures, JVM stacks, capability IDs, JSON or file paths.
+        if(detail.matches("[A-Za-z][A-Za-z0-9 .,;:()'/-]{4,150}")&&!detail.matches(".*(?:Exception|Error: Server Error|java\\.|star\\.|[A-Za-z][a-z]+[A-Z][a-z]+).*"))
+            return "STAR 返回 "+detail;
+        return "未收到可判定具体原因的错误说明。";
+    }
     public static String failureReason(String raw) {
         String t=raw==null?"":raw;
+        if(t.contains("当前迭代为 0，解尚未初始化"))return "当前迭代为 0，解尚未初始化，无法导出壁面数据。";
+        if(t.contains("未读到已有解场或初始化状态"))return "未读到可采样的解场，未导出 CSV。";
+        if(t.contains("当前网格上缺少有效采样值"))return "当前网格上的场数据含缺失值，未发布 CSV。请检查所选边界上的解场。";
+        if(t.contains("所选边界在体网格上的面数为 0"))return "所选边界有 0 个网格面，当前没有可导出的采样点。请选择对应区域内实际承载网格的边界。";
+        int collision=t.indexOf("目标位置与另一旋转圆柱重叠：");
+        if(collision>=0){
+            var names=java.util.regex.Pattern.compile("^[\\p{L}\\p{N}_.-]+").matcher(t.substring(collision+"目标位置与另一旋转圆柱重叠：".length()));
+            String other=names.find()?names.group():"（详见任务报告）";
+            return "指定位置会与旋转圆柱 "+other+" 相交，本次位移未执行。";
+        }
         if(t.contains("explicit_delete_target_mismatch"))return "方案中的删除对象与用户点名目标不一致，未执行删除。已保存的其他修改保留；目标名称和引用检查见详情。";
         if(t.contains("delete_only_scope"))return "本轮要求仅删除，未执行额外的新建或重建。已保存的删除保留；目标匹配和其余检查记录见详情。";
         if(t.contains("completed_workflow_replay"))return "本轮外流场已完成并通过配置检查，重复重建未执行。已保存的修改保留；实际域范围、边界和后续检查见详情。";
@@ -3637,7 +4051,7 @@ public class CodexAssistant extends StarMacro {
         if(t.contains("体网格一致性检查未通过")) {
             if(t.contains("体网格范围与当前关联几何不一致"))return "当前体网格与修改后的几何范围不一致，求解未启动。请重新生成或导入匹配的体网格；实际范围和检查记录见详情。";
             if(t.contains("没有实际体单元")||t.contains("没有当前有限体积体网格表示"))return "当前没有可用的流动体网格，求解未启动。请先生成或导入体网格；具体检查结果见详情。";
-            return "体网格检查未通过，求解未启动。当前无法确认网格与几何一致，具体原因和读数见详情。";
+            return "求解未启动。"+diagnosticSentence(t.substring(t.indexOf("体网格一致性检查未通过")+"体网格一致性检查未通过".length()).replaceFirst("^[：:]",""));
         }
         if(t.contains("PARALLEL_FATAL")||t.contains("Trimmer::")||t.contains("Error cutting cell")||t.contains("disconnected edge interaction"))
             return "体网格生成失败：网格器无法处理局部表面交线或单元切割。需检查报错位置附近的表面质量，尚不能据此确定具体CAD缺陷。原始错误、位置和恢复文件见详情。";
@@ -3654,13 +4068,18 @@ public class CodexAssistant extends StarMacro {
         if(t.contains("SSLException")||t.contains("SSLHandshakeException")||t.contains("HTTPS/TLS 连接失败"))return "模型服务的安全连接失败，暂时无法完成请求。连接诊断见详情。";
         if(t.contains("UnknownHostException")||t.contains("无法解析 API 主机名"))return "无法找到模型服务地址，请检查API地址和网络解析。诊断见详情。";
         if(t.contains("JSON 缺少")||t.contains("方案必须是JSON")||t.contains("API 响应缺少")||t.contains("API 未返回文本"))return "模型返回的内容不完整或格式不符合要求，当前请求未完成。已保存修改保留，原始响应见详情。";
-        if(t.matches("(?s).*(配置任务停止：|请求失败:|连接检查失败:|生成方案失败:|无法建立修改报告：|操作未完成，当前内存可能已有部分变化：|执行失败：).*"))return "当前操作未完成，已停止后续执行。已保存的修改、具体失败位置和恢复说明见详情。";
+        var wrapper=java.util.regex.Pattern.compile("配置任务停止[：:]|请求失败[：:]|连接检查失败[：:]|生成方案失败[：:]|无法建立修改报告[：:]|操作未完成，当前内存可能已有部分变化[：:]|执行失败[：:]|报告写入失败[：:]").matcher(t);
+        if(wrapper.find()){
+            String where=wrapper.group().startsWith("报告")?"报告保存失败。":wrapper.group().startsWith("无法建立")?"任务未能启动。":"本轮未完成。";
+            return where+diagnosticSentence(t.substring(wrapper.end()));
+        }
         return null;
     }
 
     public static String userFacingMessage(String raw) {
         String t=raw==null?"":raw;
-        String reason=failureReason(t);
+        boolean receipt=t.startsWith("已保存 ")||t.startsWith("本轮没有新增已保存修改")||t.startsWith("本轮操作未完成")||t.startsWith("本轮未完成。");
+        String reason=receipt?null:failureReason(t);
         if(reason!=null)return reason;
         t=t.replaceAll("(?s)<think>.*?</think>","").replaceAll("(?s)```.*?```","（技术内容已放入详情）");
         t=t.replaceAll("\\u001B\\[[;\\d]*[ -/]*[@-~]","");
@@ -3676,6 +4095,7 @@ public class CodexAssistant extends StarMacro {
     private void finishLiveReply(String message) {
         String display=userFacingMessage(message);
         if(!display.equals(message))lastDetails+="\n\n原始回复/诊断：\n"+message;
+        recordChat("assistant",display);
         replaceLiveBody(display, true);
         liveStart = -1;
         streamingText.setLength(0);
@@ -3705,6 +4125,10 @@ public class CodexAssistant extends StarMacro {
         }
     }
 
+    public java.util.function.Consumer<String> nativeProgressReporter() {
+        long request=requestGeneration;
+        return phase -> showProgressPhase(request,phase);
+    }
     private void showProgressPhase(long request, String phase) {
         if (phase.equals(requestedPhase)) return;
         requestedPhase = phase;
@@ -3772,7 +4196,7 @@ public class CodexAssistant extends StarMacro {
                 }
             } catch(Exception error) { cancellation+="\n取消时报告更新失败："+rootMessage(error); }
         }
-        if (liveStart >= 0) finishLiveReply(cancellation);
+        if (liveStart >= 0) {String partial=streamingText.toString();finishLiveReply(partial.isBlank()?cancellation:partial+"\n"+cancellation);}
         setBusy(false, "已取消");
     }
 
@@ -3826,6 +4250,7 @@ public class CodexAssistant extends StarMacro {
 
     private String[] lookupSkill(String question) throws Exception {
         Path bridge = findSkillBridge();
+        if (bridge == null) return new String[] {"", "未配置可选的本机教程检索目录，本轮使用插件内置操作指南。"};
         ProcessBuilder builder = new ProcessBuilder(findPythonExecutable(), bridge.toString());
         builder.environment().put("PYTHONUTF8", "1");
         builder.environment().put("PYTHONIOENCODING", "utf-8");
@@ -3896,7 +4321,7 @@ public class CodexAssistant extends StarMacro {
             Path bridge = root.resolve("scripts/starccm_skill_bridge.py").toAbsolutePath().normalize();
             if (Files.isRegularFile(bridge)) return bridge;
         }
-        throw new IOException("找不到 scripts/starccm_skill_bridge.py；请在“仿真 ⋯ → 资料目录”选择安装包的 runtime 目录，也可设置 STARCCM_ASSISTANT_HOME。");
+        return null;
     }
 
     private static String findPythonExecutable() {
@@ -3996,6 +4421,8 @@ public class CodexAssistant extends StarMacro {
     private static String rootMessage(Throwable error) {
         Throwable currentError = error;
         while (currentError.getCause() != null) currentError = currentError.getCause();
+        if(currentError instanceof java.net.UnknownHostException)return "无法解析 API 主机名："+currentError.getMessage();
+        if(currentError instanceof java.net.SocketTimeoutException)return "连接或读取响应超时";
         return currentError.getMessage() == null ? currentError.toString() : currentError.getMessage();
     }
 }

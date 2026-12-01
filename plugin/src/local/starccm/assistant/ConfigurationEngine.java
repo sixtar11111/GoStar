@@ -48,12 +48,119 @@ public final class ConfigurationEngine {
     public ConfigurationEngine(Simulation simulation, CodexAssistant reader) {
         this.simulation = simulation;
         this.reader = reader;
-        this.operations = new WorkflowOperations(simulation);
+        this.operations = new WorkflowOperations(simulation, reader::nativeProgressReporter);
     }
 
     private long taskStartedNano;
+    private final Map<String,String> lastMovedRegions=new LinkedHashMap<>();
+    private Map<String,String> priorMovedRegions=Map.of();
+    private List<Map<String,Object>> lastSavedTargets=List.of();
+
+    public void clearDialogueReferences(){
+        operations.resetMeshFollowUp();
+        lastMovedRegions.clear();
+        priorMovedRegions=Map.of();
+        lastSavedTargets=List.of();
+    }
+
+    private void rememberSavedTargets(){
+        var targets=new ArrayList<Map<String,Object>>();
+        var moved=new LinkedHashMap<String,String>();
+        for(var row:journal){
+            if(!"saved".equals(row.get("status")))continue;
+            var target=new LinkedHashMap<String,Object>();
+            for(var key:List.of("id","kind","target_name"))if(row.get(key)!=null)target.put(key,row.get(key));
+            if(row.get("actual") instanceof Map<?,?> actual){
+                for(var key:List.of("created_id","region_ids","delta_m"))if(actual.containsKey(key))target.put(key,actual.get(key));
+                if(Set.of(RotorRotation.ACTION,RotorAssembly.GROUP).contains(row.get("kind")) && actual.get("region_ids") instanceof Collection<?> ids)
+                    for(Object id:ids)moved.put(String.valueOf(id),operations.objectName(id));
+                if(RotorAssembly.MOVE.equals(row.get("kind")))moved.put(String.valueOf(row.get("id")),String.valueOf(row.get("target_name")));
+            }
+            targets.add(target);
+        }
+        if(!moved.isEmpty()){lastMovedRegions.clear();lastMovedRegions.putAll(moved);}
+        if(!targets.isEmpty())lastSavedTargets=List.copyOf(targets.subList(Math.max(0,targets.size()-8),targets.size()));
+    }
+
+    private static double[] requestedTranslation(String goal){
+        var axes=java.util.regex.Pattern.compile("(?<![a-z0-9_])([+负正−-]?)\\s*([xyz])(?![a-z0-9_])").matcher(goal);
+        int axis=-1,sign=1;
+        while(axes.find()){
+            int next="xyz".indexOf(axes.group(2));
+            if(axis>=0 && axis!=next)return null;
+            axis=next;sign=List.of("-","负","−").contains(axes.group(1))?-1:1;
+        }
+        if(axis<0)return null;
+        var lengths=java.util.regex.Pattern.compile("(?<![0-9a-z_.])([-+]?(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+))\\s*(毫米|厘米|米|mm\\b|cm\\b|m\\b)").matcher(goal);
+        if(!lengths.find())return null;
+        double distance=Double.parseDouble(lengths.group(1))*sign*switch(lengths.group(2)){case "毫米","mm"->.001;case "厘米","cm"->.01;default->1.;};
+        if(lengths.find())return null;
+        double[] result=new double[3];result[axis]=distance;return result;
+    }
+    private static boolean sameTranslation(List<?> actual,double[] expected){
+        if(actual.size()!=3)return false;
+        for(int i=0;i<3;i++)if(!(actual.get(i) instanceof Number n) || Math.abs(n.doubleValue()-expected[i])>1e-10)return false;
+        return true;
+    }
+    /** Close a pure one-axis translation from the user's distance and the saved native group receipt. */
+    boolean layoutDisplacementFulfilled(Map<?,?> action,Map<String,Object> receipt){
+        if(!RotorAssembly.GROUP.equals(action.get("type")) || !(receipt.get("delta_m") instanceof List<?> delta) || delta.size()!=3)return false;
+        String goal=String.join("，",CodexAssistant.goalDirectives(instruction)).toLowerCase(Locale.ROOT);
+        if(goal.matches("(?s).*(网格|求解|计算|转速|报告|导出|截图|边界|检查|创建|删除|重命名|配置|设置|速度|旋向|旋转方向|并(?!保存)|和再|压力|also|mesh|rpm|solve|report|export|create|delete|check|then|并且|同时|之后|然后|再把|再将|以及).*"))return false;
+        if(!goal.matches("(?s).*(移动|平移|挪|translate|shift|move).*"))return false;
+        double[] expected=requestedTranslation(goal);
+        return expected!=null && sameTranslation(delta,expected) && receipt.get("origins_after_m") instanceof Map<?,?> origins && !origins.isEmpty();
+    }
+
+    private void checkRotorSelection(Map<?,?> action)throws IOException{
+        if(!Set.of(RotorRotation.ACTION,RotorAssembly.GROUP,RotorAssembly.MOVE).contains(action.get("type")))return;
+        double[] displacement=requestedTranslation(String.join("，",CodexAssistant.goalDirectives(instruction)).toLowerCase(Locale.ROOT));
+        if(displacement!=null && action.get("delta_m") instanceof List<?> proposed && !sameTranslation(proposed,displacement))
+            throw new IOException("位移与用户给定的方向或长度不一致，请使用 Lab 米向量 "+Arrays.toString(displacement));
+        Set<String> expected=new LinkedHashSet<>();
+        // A short numeric follow-up inherits the most recent explicit scope in this uncompleted request.
+        var directives=CodexAssistant.goalDirectives(instruction);
+        for(int index=directives.size()-1;index>=0;index--){
+            String text=directives.get(index).toLowerCase(Locale.ROOT);
+            if(text.matches("(?is).*(?:全部(?:移动|向|沿|一起|四)|所有(?:桨|旋转域|螺旋桨)|(?:移动|平移)全部|这次全部|改为全部|现在全部|改为所有|all instead|move all).*") && !text.matches("(?is).*(?:除外|除了|不必全部|不要全部|不要移动所有).*")){
+                var whole=new LinkedHashMap<Object,Object>(action);whole.remove("region_ids");whole.put("scope","all_connected");
+                // Scope discovery must not depend on the single-rotor absolute/relative target.
+                whole.remove("target_origin_m");whole.put("delta_m",List.of(0.,0.,0.));
+                expected.addAll(operations.rotorGroup(whole).regionIds());break;
+            }
+            var only=java.util.regex.Pattern.compile("(?:只让|只把|仅把|只移动|仅移动|只旋转|仅旋转|只挪|only move|only rotate)\\s*([^，,。；;]+)").matcher(text);
+            if(only.find()){
+                for(Region r:simulation.getRegionManager().getRegions()){
+                    String name=r.getPresentationName().toLowerCase(Locale.ROOT);
+                    if(java.util.regex.Pattern.compile("(?<![a-z0-9_])"+java.util.regex.Pattern.quote(name)+"(?![a-z0-9_])").matcher(only.group(1)).find())
+                        expected.add(r.getObjectKeyAsString());
+                }
+                if(!expected.isEmpty())break;
+            }
+            if(text.matches("(?is).*(同样的|同一批|原先那|刚才那|刚才的那|上次那|还是那|这两组|那两组|same (?:two |three |four )?(?:pair|group|rotor|assembl|ones)|those same).*")){
+                if(priorMovedRegions.isEmpty())throw new IOException("请指出本轮要操作的旋转域，当前对话尚无可沿用的已保存选区。");
+                expected.addAll(priorMovedRegions.keySet());break;
+            }
+        }
+        if(expected.isEmpty())return;
+        Set<?> planned=RotorRotation.ACTION.equals(action.get("type"))?new HashSet<>(operations.rotorRotation(action).ids()):RotorAssembly.GROUP.equals(action.get("type"))?new HashSet<>(operations.rotorGroup(action).regionIds()):Set.of(action.get("id"));
+        if(!expected.equals(planned))
+            throw new IOException("旋转域选择与用户指定对象不一致。请使用这些 region_ids 作为完整选区："+expected+"。");
+    }
+    private String previewGroupState="";
     public void beginTask(String goal, String destination) throws IOException {
-        instruction = goal;operations.resetStop();operations.resetApiTask();taskStartedNano=System.nanoTime();
+        previewGroupState="";
+        priorMovedRegions=Map.copyOf(lastMovedRegions);
+        List<String> directives=CodexAssistant.goalDirectives(goal);
+        String latest=directives.get(directives.size()-1);
+        // A clarification on a partially finished task must not launch another trial.
+        // A fresh explicit run in a new user message gets its own budget.
+        boolean continued=directives.size()>1 && !instruction.isBlank()
+            && directives.get(0).equals(CodexAssistant.goalDirectives(instruction).get(0));
+        if(!continued)operations.resetMeshFollowUp();
+        boolean carryRun=continued && operations.solverConsumed()
+            && SimulationActions.requestedSolverSteps(latest,simulation.getSimulationIterator().getCurrentIteration())==0;
+        instruction = goal;operations.resetStop(carryRun);operations.resetApiTask();taskStartedNano=System.nanoTime();
         savePath = Paths.get(destination).toAbsolutePath().normalize();
         Path directory = savePath.getParent().resolve(savePath.getFileName() + ".ai-reports");
         Files.createDirectories(directory);
@@ -430,14 +537,28 @@ public final class ConfigurationEngine {
         return result;
     }
 
+    private void guardConsultation(String response)throws IOException{
+        if(!CodexAssistant.feasibilityOnly(instruction))return;
+        Object value=CodexAssistant.parseJson(CodexAssistant.planJson(response));
+        if(value instanceof Map<?,?> plan)for(var key:List.of("actions","changes"))
+            if(plan.get(key) instanceof List<?> items && !items.isEmpty())
+                throw new IOException("当前用户询问可行性，请根据已读取对象答复。");
+    }
+
     public String preview(String response) throws Exception {
+        guardConsultation(response);
         // A malformed repeat may omit required native arguments. Recognize only
         // an already-saved identical/subset transaction before schema validation,
         // returning its real completion proof rather than inviting re-execution.
         Object planned=CodexAssistant.parseJson(CodexAssistant.planJson(response));
         if(planned instanceof Map&&((Map<?,?>)planned).get("actions") instanceof List){List<?> actions=(List<?>)((Map<?,?>)planned).get("actions");if(actions.size()==1&&actions.get(0) instanceof Map)validateWorkflowReplay((Map<?,?>)actions.get(0));}
         Map<?,?> action=operations.action(response,instruction);
-        if(action!=null){validateJournalAction(action);return operations.preview(action);}
+        if(action!=null){
+            validateJournalAction(action);
+            if(RotorRotation.ACTION.equals(action.get("type")))previewGroupState=operations.rotorRotation(action).state();
+            if(RotorAssembly.GROUP.equals(action.get("type")))previewGroupState=operations.rotorGroup(action).state();
+            return operations.preview(action);
+        }
         StringBuilder out=new StringBuilder();
         for(Map<?,?> change:changes(response)) {
             Slot slot=slots.get(change.get("id"));
@@ -449,6 +570,7 @@ public final class ConfigurationEngine {
     }
 
     public Map<String,Object> apply(String response) throws Exception {
+        guardConsultation(response);
         if(blocked) throw new IOException("上轮失败，需要处理恢复状态后重新开始任务。");
         if(!simulation.isValid() || simulation.isBusy()
                 || (simulation.isMeshing() && simulation.get(star.meshing.MeshPipelineController.class).isGeneratingMesh())) throw new IOException("仿真正在计算/划网格或已关闭，未修改。valid="+simulation.isValid()+", busy="+simulation.isBusy());
@@ -504,6 +626,7 @@ public final class ConfigurationEngine {
             StringBuilder details=new StringBuilder(note);
             for(Map<String,Object> row:applied)details.append("\n").append(row.get("parameter")).append("：")
                 .append(json(row.get("before"))).append(" → ").append(json(row.get("actual"))).append(' ').append(row.get("unit")).append("（已读回并保存）");
+            for(Slot changed:attempted)if(changed.path.startsWith("网格操作 / "))operations.trackMeshOwner(changed.object);
             return Map.of("continue",structural,"summary",details.toString(),"progress",true,"report",reportBase+".md");
         } catch(Exception error) {
             blocked=true; outcome="failed";
@@ -540,13 +663,23 @@ public final class ConfigurationEngine {
     public String inspectionJson(Map<?,?> value){return json(value);}
     public String engineeringContext(String goal){try{return json(RecommendationContext.inspect(simulation,Map.of("query","*"),goal));}catch(Exception e){return json(Map.of("read_error",e.toString(),"policy","经验建议读取失败，不得把未知值当用户指定；可用recommendations明确输入"));}}
     public String inspectRecommendations(String request)throws Exception{return json(RecommendationContext.inspect(simulation,(Map<?,?>)CodexAssistant.parseJson(request),instruction));}
-    public String readiness(){latestPlanningAssessment=deletionOnlyGoal(instruction)||!explicitDeletionDirective(instruction).isEmpty()?assessCompletion():currentReadiness(completionTargets());return json(latestPlanningAssessment);}
+    public String readiness(){
+        latestPlanningAssessment=new LinkedHashMap<>(deletionOnlyGoal(instruction)||!explicitDeletionDirective(instruction).isEmpty()?assessCompletion():currentReadiness(completionTargets()));
+        int budget=SimulationActions.requestedSolverSteps(instruction,simulation.getSimulationIterator().getCurrentIteration());
+        if(budget>0 || operations.solverConsumed()){
+            latestPlanningAssessment.put("solver_trial_steps",budget);
+            latestPlanningAssessment.put("solver_run_already_consumed",operations.solverConsumed());
+        }
+        return json(latestPlanningAssessment);
+    }
     public void recordMetric(Map<?,?> data)throws IOException{if(reportBase==null||metrics.size()>=300)return;Map<String,Object> row=new LinkedHashMap<>();data.forEach((k,v)->row.put(String.valueOf(k),v));metrics.add(row);writeReport();}
     public String inspectMeshQuality(String axis,Double plane){return json(MeshQualitySnapshot.inspect(simulation,axis,plane));}
     public String inspectSection(String query,String axis,double plane,String projection){operations.refresh();return operations.inspectSection(query,axis,plane,projection);}
     public void recordInspection(String scope,String query,int offset,String result)throws IOException {
         if(!hasActiveTask()||inspections.size()>=200)return;
-        inspections.add(new LinkedHashMap<>(Map.of("scope",scope,"query",query,"offset",offset,"result",result)));writeReport();
+        var entry=new LinkedHashMap<String,Object>(Map.of("scope",scope,"query",query,"offset",offset,"result",result));
+        if("preflight_rejection".equals(scope))entry.put("journal_size",journal.size());
+        inspections.add(entry);writeReport();
     }
 
     public String inspectRelations(String query,int offset) {
@@ -558,7 +691,7 @@ public final class ConfigurationEngine {
     }
     public boolean isLongOperation(String response)throws Exception {
         Map<?,?> action=operations.action(response,instruction);
-        return action!=null && (ExtendedActions.TYPES.contains(action.get("type")) || CommonActions060.TYPES.contains(action.get("type")) || AerodynamicReports.TYPES.contains(action.get("type")) || "invoke_api".equals(action.get("type")) || NativeGeometryRepair.TYPES.contains(action.get("type")) || Set.of("execute_mesh","create_block","import_cad","create_volume_mesh","create_subtract","create_regions","execute_boolean","set_part_selection","run_solver","delete_object","update_block","rename_object","split_surfaces","set_prism_mesher","configure_prism_layers","configure_mesh_defaults","configure_boolean","configure_physics_profile","configure_external_physics","configure_flow_conditions","prepare_external_aero","repair_external_aero","create_parts_from_cad").contains(action.get("type")));
+        return action!=null && (ExtendedActions.TYPES.contains(action.get("type")) || CommonActions060.TYPES.contains(action.get("type")) || AerodynamicReports.TYPES.contains(action.get("type")) || "invoke_api".equals(action.get("type")) || NativeGeometryRepair.TYPES.contains(action.get("type")) || Set.of("improve_mesh_quality","execute_mesh","create_block","import_cad","create_volume_mesh","create_subtract","create_regions","execute_boolean","set_part_selection","run_solver","delete_object","update_block","rename_object","split_surfaces","set_prism_mesher","configure_prism_layers","configure_mesh_defaults","configure_boolean","configure_physics_profile","configure_external_physics","configure_flow_conditions","prepare_external_aero","repair_external_aero","create_parts_from_cad").contains(action.get("type")));
     }
     public boolean abortOperation() { return operations.abort(); }
     private Path checkpoint()throws IOException{if(!backups.isEmpty())return Path.of(backups.get(0));Path backup=reportBase.resolveSibling(reportBase.getFileName()+"-before-1.sim");simulation.saveState(savePath.toString());Files.copy(savePath,backup);backups.add(backup.toString());return backup;}
@@ -589,7 +722,65 @@ public final class ConfigurationEngine {
         for(int index=entries.size()-1;index>=0;index--){Map<?,?> row=entries.get(index);if("saved".equals(row.get("status")))return completedWorkflowReplayCandidate(action,row)?row:Map.of();}return Map.of();
     }
 
+    static boolean measuredMeshReplay(Map<?,?> action,List<? extends Map<?,?>> entries,long cells){
+        for(int i=entries.size()-1;i>=0;i--){
+            var row=entries.get(i);
+            if(!"saved".equals(row.get("status")))continue;
+            if(!(row.get("actual") instanceof Map<?,?> actual) || !(actual.get("quality_snapshot") instanceof Map<?,?> q)
+                || !Objects.equals(action.get("id"),actual.containsKey("mesh_id")?actual.get("mesh_id"):row.get("id"))
+                || !(q.get("cell_count") instanceof Number n) || cells<=0 || cells!=n.longValue()
+                || !Double.isFinite(MeshTrialQuality.metric(q,"SkewnessAngle","max")))return false;
+            if("improve_mesh_quality".equals(action.get("type")))return true;
+            return "execute_mesh".equals(action.get("type")) && ("execute_mesh".equals(row.get("kind"))
+                || Boolean.TRUE.equals(actual.get("meshing_executed"))
+                || q.get("quality_improvement") instanceof Map<?,?> trial && trial.containsKey("candidate"));
+        }
+        return false;
+    }
+
     private void validateWorkflowReplay(Map<?,?> action)throws IOException{
+        if(Set.of("execute_mesh","improve_mesh_quality").contains(action.get("type")) && action.get("id") instanceof String id){
+            var manager=simulation.has(star.meshing.MeshOperationManager.class);
+            if(manager!=null)for(var mesh:manager.getObjects()){
+                if(!(mesh instanceof star.meshing.AutoMeshOperation)||!id.equals(mesh.getObjectKeyAsString())||mesh.isDirty())continue;
+                var rep=simulation.getRepresentationManager().getObject("Volume Mesh");
+                if(rep instanceof star.common.FvRepresentation fv && measuredMeshReplay(action,journal,fv.getCellCount()))
+                    throw new IOException("本轮已检查并保存此网格，操作及单元数未变。请用 current_mesh_quality 汇报最大偏斜角、超限数量和首层覆盖，继续其余要求或结束。");
+            }
+        }
+        if(RotorRotation.ACTION.equals(action.get("type")))for(var row:journal){
+            if(!"saved".equals(row.get("status"))||!RotorRotation.ACTION.equals(row.get("kind"))
+                ||!(row.get("recommended") instanceof Map<?,?> prior)||!(row.get("actual") instanceof Map<?,?> actual))continue;
+            if(List.of("axis_lab","angle_deg","pivot","point_m").stream().allMatch(k->equal(prior.get(k),action.get(k)))
+                && actual.get("region_ids") instanceof List<?> ids && !Collections.disjoint(ids,operations.rotorRotation(action).ids()))
+                throw new IOException("本轮已保存所选桨的此次相对旋转，按回执继续剩余网格任务。");
+        }
+        if(action.containsKey("delta_m") && (RotorAssembly.GROUP.equals(action.get("type")) || RotorAssembly.MOVE.equals(action.get("type")))){
+            for(var row:journal){
+                if(!"saved".equals(row.get("status")) || !(row.get("actual") instanceof Map<?,?> actual)
+                   || !(row.get("recommended") instanceof Map<?,?> prior) || !equal(prior.get("delta_m"),action.get("delta_m")))continue;
+                if(!Set.of(RotorAssembly.GROUP,RotorAssembly.MOVE).contains(row.get("kind")))continue;
+                var moved=actual.get("region_ids") instanceof Collection<?> ids?ids:List.of(row.get("id"));
+                var selected=RotorAssembly.GROUP.equals(action.get("type"))?operations.rotorGroup(action).regionIds():List.of(action.get("id"));
+                if(!Collections.disjoint(selected,moved))throw new IOException("本轮已保存此位移，请核对回执中的位置，避免重复平移同一组件。");
+            }
+        }
+        if(RotorAssembly.MOVE.equals(action.get("type")) || RotorAssembly.MESH.equals(action.get("type"))) {
+            for(int index=journal.size()-1;index>=0;index--){
+                var row=journal.get(index);
+                if(!"saved".equals(row.get("status")))continue;
+                if(RotorAssembly.MESH.equals(action.get("type"))){
+                    if(RotorAssembly.MESH.equals(row.get("kind")) && Objects.equals(row.get("id"),action.get("id")))
+                        throw new IOException("本轮已经重划并核对过该布局，各区单元数和接口面数见已保存回执；请完成本轮或处理其他要求。");
+                    break;
+                }
+                if(!Objects.equals(row.get("id"),action.get("id")))continue;
+                if(RotorAssembly.MOVE.equals(row.get("kind")) && row.get("recommended") instanceof Map<?,?> priorMove
+                    && action.containsKey("delta_m") && equal(action.get("delta_m"),priorMove.get("delta_m")))
+                    throw new IOException("本轮该桨已经按此位移移动，请使用已读回轴心结束该项操作。");
+                break;
+            }
+        }
         if(!externalWorkflow(action.get("type")))return;
         Map<?,?> prior=completedWorkflowReplaySource(action,journal);if(prior.isEmpty())return;
         Map<String,Set<String>> targets=receiptTargets((Map<?,?>)prior.get("actual"));if(targets.get("region_ids").isEmpty()&&targets.get("mesh_ids").isEmpty())return;
@@ -672,6 +863,11 @@ public final class ConfigurationEngine {
         if(!"repair_external_aero".equals(action.get("type"))||!regionRecreationAuthorized(goal))throw new IOException("region_recreation_not_authorized：recreate_region=true仅用于当前用户明确要求删除现有流体区域并重建或按上一步继续；普通修复、仅删除、只读、否定或条件请求不能自动扩大为删除重建。默认修复仍保留现有区域。请按实际请求选择公开动作。");
     }
     private void validateJournalAction(Map<?,?> action)throws IOException{
+        if((RotorAssembly.GROUP.equals(action.get("type")) || RotorAssembly.MOVE.equals(action.get("type"))) && action.containsKey("delta_m")
+            && instruction.matches("(?is).*(一点|少许|稍微|a little|a bit).*")
+            && !instruction.matches("(?is).*(?:[0-9零一二两三四五六七八九十半]\\s*(?:米|厘米|毫米|千米|mm|cm|m\\b|inches|feet)|[0-9]\\s*[,，]\\s*[-+0-9]|你定|你决定|自行选|你选择|you (?:choose|decide)).*"))
+            throw new IOException("需要补充位移：要沿指定方向移动多远？请给出距离和单位。");
+        checkRotorSelection(action);
         validateRegionRecreationAuthorization(action,instruction);
         validateWorkflowReplay(action);
         if("delete_object".equals(action.get("type"))){validateRegionDeletionAuthorization(action,instruction,String.valueOf(action.get("id")).startsWith("star.common.Region_"));validateExplicitDeletionTarget(instruction,operations.objectName(action.get("id")));}
@@ -685,8 +881,31 @@ public final class ConfigurationEngine {
         }
         if("update_block".equals(action.get("type")))for(Map<String,Object> prior:journal)if("saved".equals(prior.get("status"))&&"update_block".equals(prior.get("kind"))&&Objects.equals(prior.get("id"),action.get("id")))throw new IOException("本轮已更新此外域一次；没有新的用户尺寸或实测约束，不再反复扩大，请验证当前净距并完成下游配置。");
     }
+    private Map<String,Object> applySurfaceExport(Map<?,?> action) throws Exception {
+        Map<String,Object> actual=operations.exportSurface(action,reportBase.getParent());
+        Map<String,Object> row=new LinkedHashMap<>();
+        row.put("kind",SurfaceFieldExport.ACTION);
+        row.put("id",action.get("id"));
+        row.put("target_name",actual.get("boundary"));
+        row.put("parameter","导出边界面中心数据");
+        row.put("recommended",action);
+        row.put("reason",action.get("reason"));
+        row.put("actual",actual);
+        row.put("status","exported");
+        journal.add(row);
+        latestPlanningAssessment=Map.of();
+        outcome="applied";
+        note=ChangeSummary.item(row);
+        writeReport();
+        return Map.of("continue",true,"progress",true,"summary",note,"report",reportBase+".md");
+    }
     private Map<String,Object> applyAction(Map<?,?> action)throws Exception {
         validateJournalAction(action);
+        if(RotorRotation.ACTION.equals(action.get("type")) && !operations.rotorRotation(action).state().equals(previewGroupState))
+            throw new IOException("预览后旋转组的几何或轴系有变化，请重新核对。");
+        if(RotorAssembly.GROUP.equals(action.get("type")) && !operations.rotorGroup(action).state().equals(previewGroupState))
+            throw new IOException("预览后旋转组件状态已改变，请按新位置重新校验整组位移");
+        if (SurfaceFieldExport.ACTION.equals(action.get("type"))) return applySurfaceExport(action);
         Path backup=checkpoint();
         Set<String> previousOutputs=externalWorkflow(action.get("type"))?workflowOutputInventory():Set.of();
         Map<String,Object> row=new LinkedHashMap<>();row.put("parameter",operations.preview(action));
@@ -700,10 +919,20 @@ public final class ConfigurationEngine {
             Map<String,Object> operationResult=operations.execute(action);row.put("actual",operationResult);
             if(externalWorkflow(action.get("type"))){Set<String> created=workflowOutputInventory();created.removeAll(previousOutputs);row.put("created_output_ids",new ArrayList<>(created));}
             if(Boolean.TRUE.equals(operationResult.get("skipped"))){row.put("status","skipped");outcome="applied";note=String.valueOf(operationResult.get("validation"));writeReport();return Map.of("continue",true,"skipped",true,"summary",note,"report",reportBase+".md");}
-            simulation.saveState(savePath.toString());saved=true;row.put("status","saved");
+            simulation.saveState(savePath.toString());saved=true;row.put("status","saved");operations.trackSavedMeshAction(action,operationResult,instruction);rememberSavedTargets();
             latestPlanningAssessment=Map.of();deletedExistence.clear();
             if(externalWorkflow(action.get("type"))){Map<String,Object> remembered=new LinkedHashMap<>();for(String key:List.of("body_id","reference_length_m","domain_scale_m","domain_mode","domain_bounds_m"))if(operationResult.containsKey(key))remembered.put(key,operationResult.get(key));remembered.put("source","Previous saved native workflow measurement for this body; retain only when the selected body identity matches. This is not evidence that a new region or mesh has been created.");knownSavedEngineeringFacts=remembered;}
+            if(operationResult.get("numerical_diagnostics") instanceof Map<?,?> diag && Boolean.TRUE.equals(diag.get("requires_review"))){
+                outcome="incomplete";
+                note="已保存实际求解结果。残差出现非有限数或多项持续增长，载荷暂不可采用。详见任务报告中的残差读数。";
+                writeReport();
+                return Map.of("continue",false,"failed",true,"summary",note,"report",reportBase+".md");
+            }
             outcome="applied";note=operations.preview(action)+"\n已执行并保存。";writeReport();
+            if(layoutDisplacementFulfilled(action,operationResult))
+                return Map.of("continue",false,"progress",true,"verified_requested_translation",true,"report",reportBase+".md");
+            if("run_solver".equals(action.get("type")))return Map.of("continue",false,"summary",note,"progress",true,
+                "report",reportBase+".md","saved_solve_evidence",savedSolveEvidence());
             return Map.of("continue",!Set.of("run_solver","prepare_external_aero","repair_external_aero","configure_physics_profile","configure_external_physics","configure_flow_conditions").contains(action.get("type")),"summary",note,"progress",true,"report",reportBase+".md");
         }catch(Exception error){blocked=true;outcome="failed";
             if(error instanceof AerodynamicReports.ReportException)row.put("actual",((AerodynamicReports.ReportException)error).receipt());
@@ -842,7 +1071,7 @@ public final class ConfigurationEngine {
 
     private Map<String,Object> currentReadiness(Map<String,Set<String>> targets){
         Set<String> regions=targets.get("region_ids");boolean scoped=!regions.isEmpty()||!targets.get("mesh_ids").isEmpty();
-        Map<String,Object> full=CaseReadiness.inspect(simulation,CodexAssistant.completionScope(instruction),regions.isEmpty()&&scoped?Set.of("<no_region_associated_with_target>"):regions);
+        Map<String,Object> full=CaseReadiness.inspect(simulation,CodexAssistant.completionScope(instruction),regions,scoped);
         Map<String,Object> result=new LinkedHashMap<>();result.put("target_scope",targets);result.put("scope_policy",scoped?"Only this task's affected chain is evaluated; unrelated objects remain outside the requested modification scope":"SIM inventory for planning; missing items do not authorize modifying objects outside the user's request");
         for(String key:List.of("requested_configuration_items_present","incomplete_reasons","flow_solver_basics_ready","flow_solver_incomplete_reasons","boundary_counts","inspection_errors","goal_requirements"))if(full.containsKey(key))result.put(key,full.get(key));
         result.putAll(full);return result;
@@ -964,29 +1193,115 @@ public final class ConfigurationEngine {
 
     /** Native postconditions without finalizing or writing this task. The selected
      * model can use the concrete findings to correct a plan within its normal limits. */
+    public String pendingMeshContinuation(){
+        return json(Map.of("operations",blocked?List.of():operations.pendingMeshes(instruction)));
+    }
+    /** The selected model has already received the request. Supply only a remaining
+     * finite solve whose preceding inputs have been accounted for. The returned
+     * plan uses the normal preview, approval, solver gate, save and readback path. */
+    public String pendingSolverContinuation(){
+        int current=simulation.getSimulationIterator().getCurrentIteration();
+        int steps=SimulationActions.requestedSolverSteps(instruction,current);
+        if(blocked || steps<=0 || operations.solverConsumed() || !operations.pendingMeshes(instruction).isEmpty())return "";
+        if(!SolverContinuation.goalCovered(instruction,Map.of())){
+            if(journal.isEmpty())return "";
+            Map<?,?> last=journal.get(journal.size()-1);
+            if(!"saved".equals(last.get("status")) || !externalWorkflow(last.get("kind"))
+                || !(last.get("recommended") instanceof Map<?,?> chosen) || !(last.get("actual") instanceof Map<?,?> actual)
+                || !Boolean.TRUE.equals(actual.get("meshing_executed")) || !SolverContinuation.goalCovered(instruction,chosen)
+                || !Boolean.TRUE.equals(ExternalAeroWorkflow.currentCompletionEvidence(simulation,chosen,actual).get("verified")))return "";
+        }
+        Map<String,Object> action=operations.pendingSolveAction(steps);
+        return action.isEmpty()?"":json(Map.of("actions",List.of(action),"changes",List.of(),"unsupported",List.of(),"complete",false,
+            "explanation","执行本轮已确定的有限步求解，并读回起止迭代数。"));
+    }
     public String completionStatus(){latestPlanningAssessment=assessCompletion();return json(latestPlanningAssessment);}
 
     private Set<String> observeDeletedIds(Set<String> ids){Set<String> present=ids.isEmpty()?Set.of():operations.existingObjectIds(ids);for(String id:ids)deletedExistence.put(id,present.contains(id));return present;}
+
+    /** Engineering values already read from the saved STAR transaction. */
+    private static Map<String,Object> savedExternalSettings(Map<?,?> actual){
+        if (!(actual.get("completion_snapshot") instanceof Map<?,?> snapshot))return Map.of();
+        Map<String,Object> facts=new LinkedHashMap<>();
+        for(String key:List.of("domain_bounds_m","boundary_roles","iteration"))if(snapshot.containsKey(key))facts.put(key,snapshot.get(key));
+        for(String key:List.of("domain_mode","reference_length_m","domain_scale_m","meshing_executed"))if(actual.containsKey(key))facts.put(key,actual.get(key));
+        if(snapshot.get("flow_conditions") instanceof Map<?,?> flow){
+            facts.put("initial_flow",flow.get("initial"));
+            facts.put("reference_pressure_Pa",flow.get("reference_pressure_Pa"));
+        }
+        if(snapshot.get("physics_profile") instanceof Map<?,?> physics)facts.put("enabled_models",physics.get("enabled_models"));
+        if(snapshot.get("mesh_strategy") instanceof Map<?,?> mesh){
+            facts.put("meshers",mesh.get("meshers"));
+            facts.put("prism_settings",mesh.get("prisms"));
+            facts.put("controls_with_selected_surfaces",mesh.get("control_readback"));
+        }
+        if(actual.get("quality_snapshot") instanceof Map<?,?> quality){
+            facts.put("mesh_cell_count",quality.get("cell_count"));
+            facts.put("quality_warnings",quality.get("warnings"));
+            facts.put("prism_wall_measurements",quality.get("wall_prism_height_ranges"));
+        }
+        return facts;
+    }
+    public String savedExternalClarificationEvidence()throws Exception{
+        if(journal.isEmpty()||blocked)return "";
+        Map<String,Object> last=journal.get(journal.size()-1);
+        if(!"saved".equals(last.get("status"))||!externalWorkflow(last.get("kind"))
+            ||!(last.get("actual") instanceof Map<?,?> actual)||!(last.get("recommended") instanceof Map<?,?> action))return "";
+        if(!Boolean.TRUE.equals(ExternalAeroWorkflow.currentCompletionEvidence(simulation,action,actual).get("verified")))return "";
+        return json(savedExternalSettings(actual));
+    }
 
     /** Small native journal repeated at the end of every selected-model call.
      * Receipts are facts; they never choose the next configuration action. */
     public String planningLedger(){
         List<Object> deletions=new ArrayList<>(),saved=new ArrayList<>();int savedCount=0;
         for(Map<String,Object> row:journal){if(!"saved".equals(row.get("status")))continue;savedCount++;Map<String,Object> fact=new LinkedHashMap<>();for(String key:List.of("kind","id","target_name"))if(row.containsKey(key))fact.put(key,row.get(key));
-            if(row.get("actual") instanceof Map){Map<?,?> actual=(Map<?,?>)row.get("actual");Map<String,Object> values=new LinkedHashMap<>();for(String key:List.of("deleted_id","deleted_name","selection_ids","body_id","region_id","mesh_id","domain_mode","reference_length_m","region_recreation","reference_updates","validation","method","readback","before","actual","report","monitor","plot","configured","data_status","verified","target_name","target_id","property","reference_area_m2","reference_length_m","reference_density_kg_m3","reference_velocity_m_s","direction","origin_m","normal","monitor_ids","field_id","selection_ids","range"))if(actual.containsKey(key))values.put(key,actual.get(key));fact.put("actual",values);
+            if(row.get("actual") instanceof Map){Map<?,?> actual=(Map<?,?>)row.get("actual");Map<String,Object> values=new LinkedHashMap<>();for(String key:SurfaceWrapping.RECEIPT_FIELDS)if(actual.containsKey(key))values.put(key,actual.get(key));for(String key:List.of("delta_m","rotor_count","origins_after_m","deleted_id","deleted_name","selection_ids","body_id","region_id","mesh_id","domain_mode","reference_length_m","region_recreation","reference_updates","validation","method","readback","before","actual","report","monitor","plot","configured","data_status","verified","target_name","target_id","property","reference_area_m2","reference_length_m","reference_density_kg_m3","reference_velocity_m_s","direction","origin_m","normal","monitor_ids","field_id","selection_ids","range","iteration_before","iteration_after","requested_steps","numerical_diagnostics"))if(actual.containsKey(key))values.put(key,actual.get(key));MeshTrialQuality.addPlanningEvidence(values,actual);fact.put("actual",values);
                 if("delete_object".equals(row.get("kind"))&&actual.get("deleted_id") instanceof String){String id=actual.get("deleted_id").toString();Map<String,Object> removed=new LinkedHashMap<>();removed.put("id",id);removed.put("name",actual.getOrDefault("deleted_name",null));removed.put("saved_native_delete",true);removed.put("exists_at_saved_delete_readback",false);removed.put("exists_now",deletedExistence.containsKey(id)?deletedExistence.get(id):"not_rechecked_after_latest_write");deletions.add(removed);}
                 Map<?,?> recreated=nativeRegionRecreation(row,initialDeletionIds);if(!recreated.isEmpty()){String id=recreated.get("deleted_id").toString();Map<String,Object> removed=new LinkedHashMap<>();removed.put("id",id);removed.put("name",recreated.get("deleted_name"));removed.put("saved_native_region_recreation",true);removed.put("exists_at_saved_delete_readback",false);removed.put("exists_now",deletedExistence.containsKey(id)?deletedExistence.get(id):"not_rechecked_after_latest_write");removed.put("replacement_region_id",recreated.get("created_region_id"));deletions.add(removed);}
+                if(actual.containsKey("report_values"))fact.put("saved_report_values",actual.get("report_values"));
+                if(externalWorkflow(row.get("kind"))&&row==journal.get(journal.size()-1))fact.put("saved_external_settings",savedExternalSettings(actual));
             }saved.add(fact);if(saved.size()>16)saved.remove(0);
         }
-        Map<String,Object> ledger=new LinkedHashMap<>();ledger.put("saved_action_count",savedCount);ledger.put("confirmed_deletions",deletions);ledger.put("latest_saved_actions",saved);if(!knownSavedEngineeringFacts.isEmpty())ledger.put("known_body_measurements",knownSavedEngineeringFacts);
+        Map<String,Object> ledger=new LinkedHashMap<>();ledger.put("saved_action_count",savedCount);ledger.put("verified_file_exports",journal.stream().filter(r->"exported".equals(r.get("status"))).map(r->r.get("actual")).toList());if(!priorMovedRegions.isEmpty())ledger.put("prior_turn_rotor_selection",priorMovedRegions);if(!lastSavedTargets.isEmpty())ledger.put("last_saved_native_targets",lastSavedTargets);ledger.put("confirmed_deletions",deletions);ledger.put("latest_saved_actions",saved);if(!knownSavedEngineeringFacts.isEmpty())ledger.put("known_body_measurements",knownSavedEngineeringFacts);
         if(!latestPlanningAssessment.isEmpty()){Map<String,Object> assessment=new LinkedHashMap<>();for(String key:List.of("ready","complete","blocked","incomplete_reasons","target_scope","requested_configuration_items_present","required_deletion"))if(latestPlanningAssessment.containsKey(key))assessment.put(key,latestPlanningAssessment.get(key));if(latestPlanningAssessment.get("readiness") instanceof Map){Map<?,?> nativeFacts=(Map<?,?>)latestPlanningAssessment.get("readiness");for(String key:List.of("required_deletion","evaluated_region_ids","inspection_errors"))if(nativeFacts.containsKey(key))assessment.put(key,nativeFacts.get(key));}ledger.put("latest_native_readback",assessment);}
         ledger.put("dependency_direction","A record's input_ids are objects it consumes. Its deletion_blockers are consumers/references preventing deletion of that record itself; they do not prove that the record blocks deleting the listed consumer. A confirmed absent old ID cannot still require its own deletion; query a different live target if there is a real remaining dependency.");
         ledger.put("priority","This current native ledger supersedes older checked_data for the same IDs. Saved deletion is already executed; prior measurements are only reusable facts, not proof of rebuilding. Remaining user requirements still need real native actions and readback.");return json(ledger);
     }
 
+    public String savedSolveEvidence() {
+        for(Map<String,Object> entry:journal){
+            if(!"saved".equals(entry.get("status")) || !"run_solver".equals(entry.get("kind")) ||
+               !(entry.get("actual") instanceof Map<?,?> actual))continue;
+            Object before=actual.get("iteration_before"),after=actual.get("iteration_after"),requested=actual.get("requested_steps");
+            if(before instanceof Number start && after instanceof Number end && requested instanceof Number count
+                && end.intValue()==simulation.getSimulationIterator().getCurrentIteration()){
+                return json(Map.of("start",start,"end",end,"requested",count,
+                    "completed_requested_steps",end.longValue()-start.longValue()==count.longValue(),"saved",true,
+                    "report_values",actual.containsKey("report_values")?actual.get("report_values"):List.of(),
+                    "numerical_diagnostics",actual.containsKey("numerical_diagnostics")?actual.get("numerical_diagnostics"):Map.of()));
+            }
+        }
+        return "";
+    }
+
     public String unsupportedFactConflict(String response)throws Exception{
         Object parsed=CodexAssistant.parseJson(CodexAssistant.planJson(response));if(!(parsed instanceof Map)||!(((Map<?,?>)parsed).get("unsupported") instanceof List)||((List<?>)((Map<?,?>)parsed).get("unsupported")).isEmpty())return "";
         String claims=String.valueOf(((Map<?,?>)parsed).get("unsupported"));Set<String> cited=new LinkedHashSet<>();
+        if(claims.matches("(?is).*(保存|写入磁盘|手工写盘|save to disk|manual save).*")
+                && savePath!=null && Files.isRegularFile(savePath) && Files.size(savePath)>0
+                && journal.stream().anyMatch(row->"saved".equals(row.get("status")))){
+            return json(Map.of("persisted_sim",savePath.toString(),"bytes",Files.size(savePath),
+                "saved_actions",journal.stream().filter(row->"saved".equals(row.get("status"))).map(row->row.get("kind")).toList(),
+                "guidance","saved 仅在 STAR saveState 对当前文件成功返回后记录。请依据磁盘保存回执判断保存项；逐项保留其他尚未完成的用户需求。"));
+        }
+        if(claims.matches("(?is).*(?:残差|residual).*")){
+            String evidence=savedSolveEvidence();
+            if(!evidence.isEmpty() && CodexAssistant.parseJson(evidence) instanceof Map<?,?> receipt &&
+                    receipt.get("numerical_diagnostics") instanceof Map<?,?> diagnostics &&
+                    diagnostics.get("residuals") instanceof Map<?,?> readings && !readings.isEmpty())
+                return json(Map.of("saved_solver_receipt",receipt,"guidance","使用回执中的实际残差末值和末段范围回答已取得的读数；若用户要求完整曲线或额外量仍可说明。不要再次求解。"));
+        }
         for(String id:savedDeletionIds(journal,initialDeletionIds))if(claims.contains(id))cited.add(id);
         if(cited.isEmpty())return "";Set<String> present=observeDeletedIds(cited);cited.removeAll(present);if(cited.isEmpty())return "";
         Map<String,Object> current=assessCompletion();latestPlanningAssessment=current;if(Boolean.TRUE.equals(current.get("ready"))||Boolean.TRUE.equals(current.get("blocked")))return "";
@@ -1002,6 +1317,26 @@ public final class ConfigurationEngine {
         return new ArrayList<>(reasons);
     }
 
+    private Set<String> missingCadImports() {
+        List<String> turns=CodexAssistant.goalDirectives(instruction);
+        String goal=turns.isEmpty()?instruction:turns.get(turns.size()-1);
+        if (!goal.matches("(?is).*(?:导入|\\bimport\\b).*") ||
+            goal.matches("(?is).*(?:已(?:经)?导入|导入了|不要导入|不再导入|无需导入|禁止导入|already imported|do not import).*")) return Set.of();
+        Set<String> missing=WorkflowOperations.cadPaths(goal);
+        if (missing.isEmpty())return missing;
+        for(GeometryPart part:simulation.get(SimulationPartManager.class).getParts()) {
+            var data=part.getMetaData().getDataTable();
+            Object source=data.containsKey("GoStarImportedCadPath")?data.get("GoStarImportedCadPath"):null;
+            if(source instanceof String)missing.remove(source);
+        }
+        if(simulation.has(star.cadmodeler.SolidModelManager.class)!=null)
+            for(CadModelBase base:simulation.get(star.cadmodeler.SolidModelManager.class).getObjects())
+                if(base instanceof star.cadmodeler.CadModel model && !model.getBodyManager().getBodies().isEmpty())
+                    for(star.cadmodeler.Feature f:model.getFeatureManager().getFeatures())
+                        if(f instanceof star.cadmodeler.ImportCadFileFeature imported && f.isValid()) missing.remove(imported.getFilePath());
+        return missing;
+    }
+
     private Map<String,Object> assessCompletion(){return assessCompletion(completionTargets());}
     private Map<String,Object> assessCompletion(Map<String,Set<String>> targets){
         if(deletionOnlyGoal(instruction)){
@@ -1012,6 +1347,42 @@ public final class ConfigurationEngine {
         boolean missing=false;
         Set<String> scopedRegions=targets.get("region_ids"),scopedMeshes=targets.get("mesh_ids");boolean scoped=!scopedRegions.isEmpty()||!scopedMeshes.isEmpty();
         Map<String,Object> readiness=currentReadiness(targets);
+        if(SurfaceWrapping.requestsRemesh(instruction) && !SurfaceWrapping.setupOnly(instruction)){
+            Set<String> unfinished=new LinkedHashSet<>(),cappedInputs=new LinkedHashSet<>(),finishedInputs=new LinkedHashSet<>();
+            for(var row:journal){
+                if("saved".equals(row.get("status")) && PlanarStlCap.ACTION.equals(row.get("kind")) &&
+                    row.get("actual") instanceof Map<?,?> cap && cap.get("output_id") instanceof String part)cappedInputs.add(part);
+                if(!"saved".equals(row.get("status")) || !(row.get("actual") instanceof Map<?,?> actual)
+                    || !(actual.get("wrapper_id") instanceof String id))continue;
+                if(actual.containsKey("remeshed_surface")){
+                    unfinished.remove(id);
+                    if(actual.get("input_id") instanceof String part)finishedInputs.add(part);
+                }
+                else unfinished.add(id);
+            }
+            cappedInputs.removeAll(finishedInputs);
+            if(!cappedInputs.isEmpty()){missing=true;note+="\n已创建封口副本，当前请求还要求对这些副本包面并重划："+cappedInputs;}
+            if(!unfinished.isEmpty()){missing=true;note+="\n配置检查：仍需执行目标包面的表面重划，并读回其三角面。操作 ID "+unfinished;}
+        }
+        for(Map<String,Object> pending:operations.pendingMeshes(instruction)){
+            missing=true;
+            note+="\n网格“"+pending.get("name")+"”的参数已保存，所属操作仍待划分。";
+        }
+        if (SurfaceFieldExport.distributionRequested(instruction)
+                && journal.stream().noneMatch(r->"exported".equals(r.get("status")))) {
+            missing=true;
+            String cause = SurfaceFieldExport.missingSolution(simulation);
+            note+="\n"+(cause.isEmpty() ? "本轮尚无已核验的壁面采样 CSV。" : cause);
+        }
+        int authorizedSteps=SimulationActions.requestedSolverSteps(instruction,simulation.getSimulationIterator().getCurrentIteration());
+        if(authorizedSteps>0 && !operations.solverConsumed()){
+            missing=true;note+="\n本轮要求运行求解；完成工况及网格检查后应继续执行一次 "+authorizedSteps+" 步，并读回实际迭代数。";
+        }
+        Set<String> absentSources=missingCadImports();
+        if(!absentSources.isEmpty()){
+            missing=true;
+            note+="\n配置检查：本轮指定的 CAD 路径尚无实际导入记录："+String.join("、",absentSources)+"。上一轮的其他文件不能满足此次导入。";
+        }
         if(!explicitDeletionDirective(instruction).isEmpty()){
             Set<String> deletedIds=savedDeletionIds(journal,initialDeletionIds);
             Map<String,Object> deletion=compoundDeletionAssessment(instruction,journal,blocked,observeDeletedIds(deletedIds),initialDeletionIds);
@@ -1023,7 +1394,20 @@ public final class ConfigurationEngine {
         }
         Set<String> latestMeshes=new HashSet<>(),liveMeshIds=new HashSet<>();
         if(simulation.has(star.meshing.MeshOperationManager.class)!=null)for(star.meshing.MeshOperation mesh:simulation.get(star.meshing.MeshOperationManager.class).getObjects())liveMeshIds.add(mesh.getObjectKeyAsString());
-        for(int index=journal.size()-1;index>=0;index--){Map<String,Object> row=journal.get(index);if(!"saved".equals(row.get("status"))||!(row.get("actual") instanceof Map))continue;Map<?,?> actual=(Map<?,?>)row.get("actual");Object quality=actual.get("quality_snapshot");String meshId=String.valueOf(actual.containsKey("mesh_id")?actual.get("mesh_id"):row.get("id"));if(!(quality instanceof Map)||!liveMeshIds.contains(meshId)||(scoped&&!scopedMeshes.contains(meshId))||!latestMeshes.add(meshId))continue;Object qstatus=((Map<?,?>)quality).get("status"),qerrors=((Map<?,?>)quality).get("read_errors");if("unavailable".equals(qstatus)||(qerrors instanceof List&&!((List<?>)qerrors).isEmpty())){missing=true;note+="\n配置检查：本次执行网格的质量读回不完整，未将网格返回成功当作质量验证通过。";}Object issues=((Map<?,?>)quality).get("mesh_geometry_issues");if(issues instanceof List&&!((List<?>)issues).isEmpty()){missing=true;note+="\n配置检查："+String.valueOf(((List<?>)issues).get(0))+"；当前网格尚不能确认合格，数值见详情。";}}
+        for(int index=journal.size()-1;index>=0;index--){Map<String,Object> row=journal.get(index);if(!"saved".equals(row.get("status"))||!(row.get("actual") instanceof Map))continue;Map<?,?> actual=(Map<?,?>)row.get("actual");Object quality=actual.get("quality_snapshot");String meshId=String.valueOf(actual.containsKey("mesh_id")?actual.get("mesh_id"):row.get("id"));if(!(quality instanceof Map)||!liveMeshIds.contains(meshId)||(scoped&&!scopedMeshes.contains(meshId))||!latestMeshes.add(meshId))continue;String metricGap=MeshQualitySnapshot.requestedMetricGap(instruction,(Map<?,?>)quality);
+            if(!metricGap.isEmpty()){missing=true;note+="\n已生成网格。请求的质量检查尚缺："+metricGap+"。";}
+            Object issues=((Map<?,?>)quality).get("mesh_geometry_issues");if(issues instanceof List&&!((List<?>)issues).isEmpty()){missing=true;note+="\n配置检查："+String.valueOf(((List<?>)issues).get(0))+"；当前网格尚不能确认合格，数值见详情。";}}
+        if(WorkflowOperations.meshRequested(instruction) && simulation.has(star.meshing.MeshOperationManager.class)!=null){
+            Set<String> createdMeshes=new LinkedHashSet<>();
+            for(var row:journal)
+                if("saved".equals(row.get("status")) && "create_volume_mesh".equals(row.get("kind"))
+                    && row.get("actual") instanceof Map<?,?> actual && actual.get("created") instanceof Map<?,?> created
+                    && created.get("id") instanceof String id)createdMeshes.add(id);
+            for(var mesh:simulation.get(star.meshing.MeshOperationManager.class).getObjects())
+                if(createdMeshes.contains(mesh.getObjectKeyAsString()) && mesh.isDirty()){
+                    missing=true;note+="\n配置检查：本轮要求生成体网格，网格操作“"+mesh.getPresentationName()+"”仍待执行。";
+                }
+        }
         String scope=CodexAssistant.completionScope(instruction);if(Boolean.TRUE.equals(readiness.get("goal_requires_full_physics"))&&scope.matches("(?is).*(气动计算|cfd|准备.{0,12}(迭代|求解)|开始.{0,12}迭代).*" )&&!EngineeringIntent.meshForbidden(scope)){
             boolean mesh=false;if(simulation.has(star.meshing.MeshOperationManager.class)!=null)for(star.meshing.MeshOperation op:simulation.get(star.meshing.MeshOperationManager.class).getObjects())if(op instanceof star.meshing.AutoMeshOperation&&(!scoped||scopedMeshes.contains(op.getObjectKeyAsString()))){mesh=true;if(op.isDirty()){missing=true;note+="\n配置检查：网格“"+op.getPresentationName()+"”在几何或设置变更后尚未更新，不能声称可开始迭代。";}}
             if(!mesh){missing=true;note+="\n配置检查：完整气动准备尚没有体网格操作。";}
@@ -1036,17 +1420,36 @@ public final class ConfigurationEngine {
     }
 
     public Map<String,Object> finish(String explanation,boolean incomplete) throws IOException {
+        return finish(explanation,incomplete,false);
+    }
+    public Map<String,Object> finishUnplanned(String explanation,boolean incomplete) throws IOException {
+        return finish(explanation,incomplete,true);
+    }
+    private Map<String,Object> finish(String explanation,boolean incomplete,boolean unplanned) throws IOException {
         Map<String,Object> checked=assessCompletion();boolean missing=!Boolean.TRUE.equals(checked.get("ready"));
         @SuppressWarnings("unchecked") List<String> reasons=(List<String>)checked.get("incomplete_reasons");
         note=reasons.isEmpty()?"":"\n"+String.join("\n",reasons);
-        if(missing){recordInspection("model_completion_statement","*",0,explanation==null?"":explanation);String stopped=incomplete&&explanation!=null?plainFailure(explanation):"";if(stopped!=null&&stopped.length()>400)stopped=stopped.substring(0,400)+"…（完整原因见详情）";note="尚未满足本轮配置要求。"+(stopped==null||stopped.isBlank()?"":"\n停止原因："+stopped)+note;}else note=explanation;
+        if(unplanned){
+            recordInspection("model_completion_statement","*",0,explanation==null?"":explanation);
+            note="停止原因："+ChangeSummary.unplannedCause(inspections,journal.size(),reasons,simulation.getSimulationIterator().getCurrentIteration());
+        }else if(missing){recordInspection("model_completion_statement","*",0,explanation==null?"":explanation);String stopped=incomplete&&explanation!=null?plainFailure(explanation):"";if(stopped!=null&&stopped.length()>400)stopped=stopped.substring(0,400)+"…（完整原因见详情）";note="尚未满足本轮配置要求。"+(stopped==null||stopped.isBlank()?"":"\n停止原因："+stopped)+note;}else note=explanation;
         if(!blocked) outcome=incomplete || missing ? "incomplete" : journal.isEmpty() ? "no_changes" : "completed";
         if(journal.isEmpty())note="本任务未执行任何写入。\n"+note;
         writeReport();
         return Map.of("continue",false,"summary",note,"report",reportBase+".md");
     }
 
-    public String chatSummary() { return ChangeSummary.render(journal,note,outcome); }
+    public void conversationReply(String message,boolean question)throws Exception {
+        if(blocked)throw new IOException("有未完成的原生操作需要恢复");
+        if(!question && !journal.isEmpty()){finish(message,false);return;}
+        note=question?message:"本轮未修改 SIM。\n"+message;
+        outcome=question?"waiting_input":"answered";
+        writeReport();
+    }
+    public String chatSummary() {
+        if(("waiting_input".equals(outcome)||"answered".equals(outcome))&&journal.isEmpty())return note;
+        return ChangeSummary.render(journal,note,outcome);
+    }
     static String plainFailure(String text) { String reason=CodexAssistant.failureReason(text);return reason==null?CodexAssistant.userFacingMessage(text):reason; }
 
     public String taskStatus() { return outcome; }
@@ -1062,8 +1465,14 @@ public final class ConfigurationEngine {
      * have a budget, so a large boundary inventory must not hide saved control roles. */
     static Map<String,Object> historyActual(Map<?,?> actual){
         Map<String,Object> result=new LinkedHashMap<>();
+        MeshTrialQuality.addPlanningEvidence(result,actual);
+        for(String key:List.of("iteration_before","iteration_after","requested_steps","report_values"))if(actual.containsKey(key))result.put(key,actual.get(key));
+        for(String key:SurfaceWrapping.RECEIPT_FIELDS)if(actual.containsKey(key))result.put(key,actual.get(key));
+        for(String k:List.of("created","created_id","method","readback","before","expected_after","unit","verified","enabled","shaft_axes_after","axis_lab","angle_deg","pivot","region_ids","region_cells","interface_faces","uncoupled_parent_faces","rotor_wall_faces","mesh_operations","delta_m","rotor_count","origins_before_m","origins_after_m","positioned_blade_id","cylinder_id"))
+            if(actual.containsKey(k))result.put(k,actual.get(k));
+        if(actual.get("after") instanceof Map<?,?> layout && layout.containsKey("rotor"))result.put("verified_rotor_assembly",layout);
         for(String key:List.of("workflow","requested_action","mode","domain_mode","status","meshing_executed","body_id","mesh_id","domain_id","boolean_id","fluid_id","region_id","region_recreation","reference_updates","created_id","created_type","deleted_id","boundary_type","name","cell_count","validation","domain_bounds_m","reference_length_m","domain_scale_m","boundary_roles","postconditions","accepted_postconditions","prism_settings","prismSettings","mesh_validity","prism_enabled","boundary_id","reused_existing","reused_id","selection_ids","mesh_consistency_check","method","readback","before","actual","report","monitor","plot","configured","data_status","verified","target_name","target_id","property","reference_area_m2","reference_density_kg_m3","reference_velocity_m_s","direction","origin_m","normal","monitor_ids","field_id","range"))if(actual.containsKey(key))result.put(key,actual.get(key));
-        for(String key:List.of("created","updated"))if(actual.get(key) instanceof Map){Map<?,?> descriptor=(Map<?,?>)actual.get(key);Map<String,Object> facts=new LinkedHashMap<>();for(String field:List.of("id","name","type","prism_enabled","prism_settings","meshers","dirty","geometry_current","producer_operation_ids","dirty_producer_operation_ids"))if(descriptor.containsKey(field))facts.put(field,descriptor.get(field));if(!facts.isEmpty())result.put(key,facts);}
+        for(String key:List.of("created","updated"))if(actual.get(key) instanceof Map){Map<?,?> descriptor=(Map<?,?>)actual.get(key);Map<String,Object> facts=new LinkedHashMap<>();for(String field:List.of("id","name","type","object_ref","object_id","class","prism_enabled","prism_settings","meshers","dirty","geometry_current","producer_operation_ids","dirty_producer_operation_ids"))if(descriptor.containsKey(field))facts.put(field,descriptor.get(field));if(!facts.isEmpty())result.put(key,facts);}
         Object rawSteps=actual.get("steps");if(rawSteps instanceof List){List<Object> roles=new ArrayList<>(),steps=new ArrayList<>();for(Object raw:(List<?>)rawSteps){if(steps.size()>=32)break;if(!(raw instanceof Map))continue;Map<?,?> source=(Map<?,?>)raw;Map<String,Object> step=new LinkedHashMap<>();for(String key:List.of("step","operation","kind","type","action","control","control_id","enabled","purpose","name","id","status","validation","role","created_id","updated_id","cell_count","boundary_type"))if(source.containsKey(key))step.put(key,source.get(key));if(source.containsKey("purpose")||source.containsKey("control"))roles.add(new LinkedHashMap<>(step));
             if(source.get("actual") instanceof Map){Map<?,?> receipt=(Map<?,?>)source.get("actual");Map<String,Object> values=new LinkedHashMap<>();for(String key:List.of("profile","model_chain_complete","required_models","wall_treatment","space_dimension","enabled_models_added","disabled_conflicting_models","boundary_ids","mach","static_temperature_K","static_pressure_Pa","speed_m_s","velocity_m_s","validation"))if(receipt.containsKey(key))values.put(key,receipt.get(key));if(!values.isEmpty())step.put("actual",values);}
             if(step.isEmpty())step.put("summary","详见任务报告的原始收据");steps.add(step);
@@ -1137,8 +1546,24 @@ public final class ConfigurationEngine {
                 throw new IOException("参数超出STAR声明范围 "+range+"："+slot.path);
         } catch(NumberFormatException ignored) { /* Unrecognized STAR range stays descriptive only. */ }
     }
+    // JSON objects and sets have no ordering. Preserve array order for axes, vectors and tuples.
+    private static String stateJson(Object value) {
+        if (value instanceof Map<?,?> map) {
+            List<String> entries = new ArrayList<>();
+            map.forEach((key,item) -> entries.add(json(String.valueOf(key))+":"+stateJson(item)));
+            java.util.Collections.sort(entries);
+            return "{"+String.join(",",entries)+"}";
+        }
+        if (value instanceof Collection<?> items) {
+            List<String> entries = new ArrayList<>();
+            for(Object item:items)entries.add(stateJson(item));
+            if(value instanceof Set<?>)java.util.Collections.sort(entries);
+            return "["+String.join(",",entries)+"]";
+        }
+        return json(value);
+    }
     static String stateToken(Object state) {
-        try { return "state:"+java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(json(state).getBytes(StandardCharsets.UTF_8))); }
+        try { return "state:"+java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(stateJson(state).getBytes(StandardCharsets.UTF_8))); }
         catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}
     }
 

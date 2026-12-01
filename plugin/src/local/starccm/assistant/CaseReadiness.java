@@ -10,6 +10,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import star.common.Boundary;
+import star.common.BoundaryInterface;
+import star.common.InternalInterface;
 import star.common.GeometryObject;
 import star.common.GeometryObjectProxy;
 import star.common.GeometryPart;
@@ -31,13 +33,17 @@ public final class CaseReadiness {
     /** Explicit evaluator scope; unrelated regions are neither completion blockers
      * nor evidence that this requested chain has the required boundaries. */
     public static Map<String,Object> inspect(Simulation sim, String goal, Set<String> regionIds) {
+        return inspect(sim, goal, regionIds, !regionIds.isEmpty());
+    }
+
+    static Map<String,Object> inspect(Simulation sim, String goal, Set<String> regionIds, boolean explicitScope) {
         if (sim == null) throw new IllegalArgumentException("simulation is required");
         List<Map<String,Object>> regions = new ArrayList<>();
         List<Map<String,Object>> boundaries = new ArrayList<>();
         List<String> errors = new ArrayList<>();
         Set<String> foundIds=new HashSet<>();
         for (Region region : sim.getRegionManager().getRegions()) {
-            if(!regionIds.isEmpty()&&!regionIds.contains(region.getObjectKeyAsString()))continue;
+            if(explicitScope&&!regionIds.contains(region.getObjectKeyAsString()))continue;
             foundIds.add(region.getObjectKeyAsString());
             Map<String,Object> r = new LinkedHashMap<>();
             r.put("id",region.getObjectKeyAsString());
@@ -109,10 +115,49 @@ public final class CaseReadiness {
                 boundaries.add(b);
             }
         }
+        try {
+            recordFluidConnections(sim, regions, boundaries);
+        } catch (RuntimeException ex) {
+            errors.add("读取区域间内部流体界面失败：" + ex.getClass().getSimpleName());
+        }
         for(String expected:regionIds)if(!foundIds.contains(expected))errors.add("目标区域已不在当前SIM："+expected);
-        Map<String,Object> result=new LinkedHashMap<>();result.put("finite_volume_mesh",FlowMeshGate.observe(sim,regionIds));result.putAll(evaluate(regions,boundaries,goal,errors,!regionIds.isEmpty()));
+        Map<String,Object> result=new LinkedHashMap<>();result.put("finite_volume_mesh",FlowMeshGate.observe(sim,regionIds,explicitScope));result.putAll(evaluate(regions,boundaries,goal,errors,explicitScope));
         result.put("evaluated_region_ids",new ArrayList<>(new TreeSet<>(foundIds)));
-        result.put("explicit_region_scope",!regionIds.isEmpty());return result;
+        result.put("explicit_region_scope",explicitScope);return result;
+    }
+
+    /** An interior fluid region may discharge through other fluid regions in the
+     * evaluated circuit. A wall, periodic face, solid contact, or name match is insufficient. */
+    private static void recordFluidConnections(Simulation sim, List<Map<String,Object>> regions,
+                                               List<Map<String,Object>> boundaries) {
+        if (regions.size() < 2) return;
+        Map<String,Set<String>> graph = new LinkedHashMap<>();
+        for (Map<String,Object> region : regions)
+            if (hasFlow(strings(region.get("enabled_models")))) graph.put(String.valueOf(region.get("id")),new HashSet<>());
+        for (Object obj : sim.getInterfaceManager().getObjects()) {
+            if (!(obj instanceof BoundaryInterface link) || !(link.getInterfaceType() instanceof InternalInterface)) continue;
+            Boundary a=link.getParentBoundary0(), b=link.getParentBoundary1();
+            if (a==null || b==null || a.getPartSurfaceGroup().getObjects().isEmpty() || b.getPartSurfaceGroup().getObjects().isEmpty()) continue;
+            String left=a.getRegion().getObjectKeyAsString(), right=b.getRegion().getObjectKeyAsString();
+            if (left.equals(right) || !graph.containsKey(left) || !graph.containsKey(right)) continue;
+            graph.get(left).add(right);
+            graph.get(right).add(left);
+        }
+        Set<String> exterior=new HashSet<>();
+        for (Map<String,Object> b : boundaries) {
+            String regionId=String.valueOf(b.get("region_id"));
+            if (graph.containsKey(regionId) && Boolean.TRUE.equals(b.get("nonempty")) && open(b)) exterior.add(regionId);
+        }
+        Set<String> connected=new HashSet<>(exterior);
+        java.util.ArrayDeque<String> queue=new java.util.ArrayDeque<>(exterior);
+        while (!queue.isEmpty()) {
+            for (String neighbor : graph.get(queue.remove()))
+                if (connected.add(neighbor)) queue.add(neighbor);
+        }
+        for (Map<String,Object> region : regions) {
+            String id=String.valueOf(region.get("id"));
+            region.put("open_boundary_via_internal_interface", connected.contains(id) && !exterior.contains(id));
+        }
     }
 
     private static GeometryPart sourcePart(PartSurface surface) {
@@ -173,7 +218,7 @@ public final class CaseReadiness {
             .replaceAll("(?is)"+symWords+"[^，,;；。\\n]{0,20}?(?:保持不变|保持现状|不变|不要修改|不修改|不改|unchanged|unmodified|as\\s+is)", "")
             .replaceAll("(?is)(?:不是|并非|非)\\s*半模|(?:not|no)\\s+(?:a\\s+)?half[ -]?model", "");
         boolean needSymmetry=boundarySetup&&symmetryIntent.matches("(?is).*(?:对称面|对称边界|半模|half[ -]?model|symmetry).*" );
-        boolean needGas=fullPhysics&&(explicitSa||explicitSst||g.matches("(?is).*(?:气动|空气|air|gas|马赫|mach).*" ));
+        boolean needGas=fullPhysics&&(g.matches("(?is).*(?:气动|空气|air|gas|马赫|mach).*" ));
         boolean modelCompletion=fullPhysics||needSa||needSst||needSteady||needUnsteady||needWall||(!onlyMesh&&!scopedNumeric&&modelSetup);
         List<String> warnings=new ArrayList<>();
         List<String> incomplete=new ArrayList<>();
@@ -233,7 +278,7 @@ public final class CaseReadiness {
             if(solid) continue;
             fluidCandidates++;
             String name=String.valueOf(r.getOrDefault("name","未命名区域"));
-            if(counts.get("nonempty_open")==0) {
+            if(counts.get("nonempty_open")==0 && !Boolean.TRUE.equals(r.get("open_boundary_via_internal_interface"))) {
                 String reason="区域“"+name+"”没有非空开放边界（Free Stream、入口或出口）；其他区域的边界不能代替本区域";
                 solverReasons.add(reason);if(fullPhysics)incomplete.add(reason);
                 else warnings.add(reason+"。网格或局部参数任务可继续，这不代表该区域可以运行外流求解。");

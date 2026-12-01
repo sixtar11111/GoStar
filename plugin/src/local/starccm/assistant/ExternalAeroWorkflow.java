@@ -29,8 +29,45 @@ final class ExternalAeroWorkflow {
         Map<String,Object> bodyBounds,recommendation;List<String> assumptions=new ArrayList<>();List<CustomMeshControl> oldControls=new ArrayList<>();
     }
     static boolean supports(String type){return "prepare_external_aero".equals(type)||"repair_external_aero".equals(type);}
-    static String contract(){return "prepare_external_aero: domain_mode=half(默认)或full。full用于完整全机，不切割原CAD、不创建对称边界，六个外域面均为开放边界；full不需symmetry_axis/plane，reference_length_m可明确给定参考弦长，缺省以流向全长作已披露特征长度。id=当前simulation_actions,body_id=明确选中的已有CAD实体部件ID,mode=create或repair（默认create）,flow_axis=+x/-x/+y/-y/+z/-z,symmetry_axis=x/y/z,symmetry_plane_m=明确平面米坐标,mach,altitude_m,target_yplus,execute_mesh=true/false。支持单实体/单流体区域的全模或主流轴平行于对称面的半模；不猜朝向。可显式flow_direction=[x,y,z]保留对称平面内的迎角，必须与主流轴同向；明确velocity_m_s也可提供方向。reference_length_m可选，缺失时实测给定根部截面的流向投影。域默认以D=max(物体流向全长,半模完整翼展)作10D净距，L单独用于翼面/近壁；可显式domain_min_m/domain_max_m覆盖，不能裁穿物体或改变对称面。可选boundary_scheme=velocity_pressure或freestream；velocity_pressure默认上游及自由侧速度入口、下游压力出口，lateral_boundary_type可显式freestream/velocity_inlet/pressure_outlet。可选profile=steady_compressible_sa等PhysicsProfiles公开profile，新建时默认SA；repair未显式指定profile时保留目标现有受支持SA/SST族与壁面处理，不把现有SST改成SA；未知族或不支持壁面处理需明确选择，用户指定模型优先。可选mesh_type=polyhedral/trimmed,base_size_m,wing_target_m,wing_min_m,farfield_target_m,maximum_cell_m,nearfield_size_m,prism_layers,first_layer_m,growth_ratio,surface_growth,volume_growth,curvature_points,CAD绝对chord_tolerance_m/surface_tolerance_m/angle_deg；明确值优先。可选static_temperature_K/static_pressure_Pa/speed_m_s/velocity_m_s/reference_pressure_Pa/turbulent_viscosity_ratio传工况接口。内部一次顺序完成域、CAD布尔、仅外面拆分、真实坐标分面、区域/边界、完整物理工况、尺寸/棱柱及最多一次网格，不逐项请求模型；不运行CFD。create遇已有区域/网格拒绝；repair通过body_id追踪唯一块外域→CAD减运算→流体输出→网格/区域依赖，只修改这一条链，缺失网格或区域会重建。可显式domain_id/boolean_id/mesh_id/region_id消除多链歧义；不删除源CAD或无关对象。没有减运算时可给明确domain_id恢复独立块外域，或在完全空的操作/区域状态重新建立；已有无法归属的生成区域不会猜测覆盖。repair中旧局部网格控制默认保留并拒绝冲突；仅明确整体重配且replace_existing_mesh_controls=true才逐项停用并记收据。生成的*_Outer控制用于禁用外域/对称面棱柱，必须保持启用；这不是翼面加密冲突，不应停用后重复划网格。所有实际子修改在steps/changes中回报；创建成功不代表几何精度、实际y+或收敛合格。"
-        +"repair_external_aero: 明确修复/重建现有外流场依赖链的原生事务。id=当前simulation_actions,body_id=所选原始封闭CAD实体ID；mode固定repair，可省略，不接受mode=create。其余必填与可选参数同prepare_external_aero：domain_mode=half/full,flow_axis,半模symmetry_axis/symmetry_plane_m,mach,altitude_m,target_yplus,execute_mesh布尔值；明确用户参数优先。由本动作内部定位和更新目标块外域、CAD布尔、当前流体输出、实际分面与区域/边界、物理工况、网格控制，缺失网格/区域直接补齐；无需先删除这些派生对象或先单独拆分/删除边界。不会删除原CAD或无关对象；多链或共享依赖不明确时仍拒绝并给实际原因。普通修复或更新外域可直接选择本事务并给更新参数，允许复用已有对象，无需为准备本事务先删除边界、区域或网格。若当前用户明确要求删除旧流体区域后重建，优先本事务recreate_region=true：内部安全处理实际引用、删旧Region并创建新ID，返回真实删除/重建证明，无需先手工分解删除。也可用合法的独立delete_object完成删除后普通repair；仅复用更新的repair回执不能充当实际删除证明，始终保留原CAD和无关对象。可选recreate_region=true仅供当前用户明确要求删除旧Region再重建：在唯一归属链内先完整预检、清除已验证静态Region/Boundary引用，实际删旧Region，再创建新ID区域；源CAD、连续体、网格操作和无关选择成员保留。原直接Region选择一对一换为新Region，旧Boundary引用不猜映射；动态查询、受管理或未知消费者拒绝。返回实际region_recreation删除/新建ID和reference_updates证明。默认false仍复用现有Region。execute_mesh=false仅配置并将旧体网格视为待更新；true在全部配置后最多生成一次网格。本动作不运行CFD，也不自动选取用户未给出的流向/对称面。";}
+    static String contract(){return "prepare_external_aero: domain_mode=half(默认)或full。full用于完整全机，不切割原CAD、不创建对称边界，六个外域面均为开放边界；full不需symmetry_axis/plane，reference_length_m可明确给定参考弦长，缺省以流向全长作已披露特征长度。id=当前simulation_actions,body_id=Geometry → Parts 下的现有实体部件 ID（只有 3D-CAD Body 时先调用 create_parts_from_cad）,mode=create或repair（默认create）,flow_axis=+x/-x/+y/-y/+z/-z,symmetry_axis=x/y/z,symmetry_plane_m=Lab米坐标（用户已声明半模时这两项可省略，执行器会读取所选机体的根部）,mach,altitude_m,execute_mesh=true/false。多面体质量选项 min_face_quality（0 至 0.2）、fix_bad_cells、post_optimize、optimization_cycles 可单项覆盖。target_yplus 可选，未指定时采用 1 作为近壁估算；明确 first_layer_m 优先。支持单实体/单流体区域的全模或主流轴平行于对称面的半模；不猜朝向。angle_of_attack_deg 为用户指定的带符号迎角，positive_incidence_axis 为正迎角偏向的有符号Lab轴。半模默认取与主流轴和对称面法向均正交的Lab正轴。全模非零迎角需按几何或用户明确的方向设置该轴。可显式flow_direction=[x,y,z]保留对称平面内的迎角，必须与主流轴同向；明确velocity_m_s也可提供方向。reference_length_m可选，缺失时实测给定根部截面的流向投影。域默认以D=max(物体流向全长,半模完整翼展)作10D净距，L单独用于翼面/近壁；可显式domain_min_m/domain_max_m覆盖，不能裁穿物体或改变对称面。可选boundary_scheme=velocity_pressure或freestream；velocity_pressure默认上游及自由侧速度入口、下游压力出口，lateral_boundary_type可显式freestream/velocity_inlet/pressure_outlet。可选profile=steady_compressible_sa等PhysicsProfiles公开profile，新建时默认SA；repair未显式指定profile时保留目标现有受支持SA/SST族与壁面处理，不把现有SST改成SA；未知族或不支持壁面处理需明确选择，用户指定模型优先。可选mesh_type=polyhedral/trimmed,base_size_m,wing_target_m,wing_min_m,farfield_target_m,maximum_cell_m,nearfield_size_m,prism_layers,first_layer_m,growth_ratio,surface_growth,volume_growth,curvature_points,CAD绝对chord_tolerance_m/surface_tolerance_m/angle_deg；明确值优先。可选static_temperature_K/static_pressure_Pa/speed_m_s/velocity_m_s/reference_pressure_Pa/turbulent_viscosity_ratio传工况接口。内部一次顺序完成域、CAD布尔、仅外面拆分、真实坐标分面、区域/边界、完整物理工况、尺寸/棱柱及网格；严重偏斜时可有限试改并复核，不逐项请求模型；不运行CFD。create遇已有区域/网格拒绝；repair通过body_id追踪唯一块外域→CAD减运算→流体输出→网格/区域依赖，只修改这一条链，缺失网格或区域会重建。可显式domain_id/boolean_id/mesh_id/region_id消除多链歧义；不删除源CAD或无关对象。没有减运算时可给明确domain_id恢复独立块外域，或在完全空的操作/区域状态重新建立；已有无法归属的生成区域不会猜测覆盖。repair中旧局部网格控制默认保留并拒绝冲突；仅明确整体重配且replace_existing_mesh_controls=true才逐项停用并记收据。生成的*_Outer控制用于禁用外域/对称面棱柱，必须保持启用；这不是翼面加密冲突，不应停用后重复划网格。所有实际子修改在steps/changes中回报；创建成功不代表几何精度、实际y+或收敛合格。"
+        +"repair_external_aero: 明确修复/重建现有外流场依赖链的原生事务。id=当前simulation_actions,body_id=所选原始封闭CAD实体ID；mode固定repair，可省略，不接受mode=create。其余必填与可选参数同prepare_external_aero：domain_mode=half/full,flow_axis,半模symmetry_axis/symmetry_plane_m,mach,altitude_m,execute_mesh 布尔值及可选 target_yplus；明确用户参数优先。由本动作内部定位和更新目标块外域、CAD布尔、当前流体输出、实际分面与区域/边界、物理工况、网格控制，缺失网格/区域直接补齐；无需先删除这些派生对象或先单独拆分/删除边界。不会删除原CAD或无关对象；多链或共享依赖不明确时仍拒绝并给实际原因。普通修复或更新外域可直接选择本事务并给更新参数，允许复用已有对象，无需为准备本事务先删除边界、区域或网格。若当前用户明确要求删除旧流体区域后重建，优先本事务recreate_region=true：内部安全处理实际引用、删旧Region并创建新ID，返回真实删除/重建证明，无需先手工分解删除。也可用合法的独立delete_object完成删除后普通repair；仅复用更新的repair回执不能充当实际删除证明，始终保留原CAD和无关对象。可选recreate_region=true仅供当前用户明确要求删除旧Region再重建：在唯一归属链内先完整预检、清除已验证静态Region/Boundary引用，实际删旧Region，再创建新ID区域；源CAD、连续体、网格操作和无关选择成员保留。原直接Region选择一对一换为新Region，旧Boundary引用不猜映射；动态查询、受管理或未知消费者拒绝。返回实际region_recreation删除/新建ID和reference_updates证明。默认false仍复用现有Region。execute_mesh=false仅配置并将旧体网格视为待更新；true在全部配置后最多生成一次网格。半模已声明时优先使用所选机体唯一实测的根部封口，无需用户重输。";}
+    /** Normalize the measured plane into the reviewed action, so preview, execution,
+     * task history and subsequent confirmation all refer to the same physical plane. */
+    static Map<?,?> resolveSymmetry(Simulation sim,Map<?,?> action,String goal)throws Exception {
+        String requested=RecommendationContext.domainMode(goal);
+        String proposed=text(action,"domain_mode",requested.isEmpty()?"half":requested);
+        if(!requested.isEmpty()&&!requested.equals(proposed))throw new IOException("请按用户给定的"+("half".equals(requested)?"半模":"全模")+"配置流体域。");
+        var resolved=new LinkedHashMap<Object,Object>(action);
+        resolved.put("domain_mode",proposed);
+        String userFlow=RecommendationContext.flowAxis(goal);
+        if(!userFlow.isEmpty())resolved.put("flow_axis",userFlow);
+        if(!proposed.equals("half"))return resolved;
+        String specified=RecommendationContext.symmetryAxis(goal);
+        if(!specified.isEmpty()){
+            resolved.put("symmetry_axis",specified);
+            resolved.put("symmetry_plane_m",RecommendationContext.symmetryPlane(goal,specified));
+            return resolved;
+        }
+        // Keep existing explicit repair parameters when the new turn does not select
+        // a domain type. An unqualified user goal cannot authorize guessing half/full.
+        if(!requested.equals("half")){
+            if(action.containsKey("symmetry_plane_m")&&text(action,"symmetry_axis","").matches("[xyz]"))return resolved;
+            throw new IOException("当前几何的全模或半模用途仍待确定。");
+        }
+        for(GeometryPart part:sim.get(SimulationPartManager.class).getLeafParts()){
+            if(!part.getObjectKeyAsString().equals(action.get("body_id"))||!(part instanceof MeshPart mesh))continue;
+            String flow=text(resolved,"flow_axis","");
+            var inference=GeometryBounds.inferHalfModel(mesh,flow);
+            if(!"inferred_from_unique_measured_cap".equals(inference.get("status")))
+                throw new IOException("所选实体没有可唯一确定的平面根部封口，请指定对称轴及坐标。");
+            resolved.put("symmetry_axis",inference.get("symmetry_axis"));
+            resolved.put("symmetry_plane_m",inference.get("symmetry_plane_m"));
+            if(flow.isEmpty())resolved.put("flow_axis",inference.get("flow_axis"));
+            return resolved;
+        }
+        throw new IOException("请先从机体的 3D-CAD 实体创建几何部件，再读取其根部封口。");
+    }
+
     static void validate(Simulation s,Map<?,?> a,ClientServerObject target)throws Exception {validate(s,a,target,"");}
     static void validate(Simulation s,Map<?,?> a,ClientServerObject target,String goal)throws Exception {
         if(target!=s)throw new IOException("外流场配置事务必须以当前仿真为目标");Plan p=prepare(s,a);
@@ -48,18 +85,21 @@ final class ExternalAeroWorkflow {
     private static double[] values(Map<String,Object> bounds,String key){List<?> a=(List<?>)bounds.get(key);return new double[]{((Number)a.get(0)).doubleValue(),((Number)a.get(1)).doubleValue(),((Number)a.get(2)).doubleValue()};}
 
     private static Plan prepare(Simulation s,Map<?,?> a)throws Exception {
+        a=AeroIncidence.resolve(a,"");
         Plan p=new Plan();boolean explicitRepair="repair_external_aero".equals(a.get("type"));if(explicitRepair&&a.containsKey("mode")&&!"repair".equals(a.get("mode")))throw new IOException("repair_external_aero固定使用mode=repair；不接受mode=create，也不预先删除现有派生对象");p.mode=explicitRepair?"repair":text(a,"mode","create");if(!Set.of("create","repair").contains(p.mode))throw new IOException("mode必须create或repair");
         if(a.containsKey("recreate_region")&&!(a.get("recreate_region") instanceof Boolean))throw new IOException("recreate_region须布尔值");p.recreateRegion=Boolean.TRUE.equals(a.get("recreate_region"));if(p.recreateRegion&&!explicitRepair)throw new IOException("recreate_region=true仅用于明确repair_external_aero删除旧区域后重建事务");
         p.full=text(a,"domain_mode","half").equals("full");if(!Set.of("half","full").contains(text(a,"domain_mode","half")))throw new IOException("domain_mode须half或full");
         p.flow=text(a,"flow_axis","").toLowerCase(Locale.ROOT);p.sym=p.full?"":text(a,"symmetry_axis","").toLowerCase(Locale.ROOT);
-        if(!p.flow.matches("[+-][xyz]")||(!p.full&&!p.sym.matches("[xyz]")))throw new IOException("须明确给出flow_axis及symmetry_axis，不能根据包围盒猜朝向");
+        if(!p.flow.matches("[+-][xyz]"))throw new IOException("flow_axis须为带符号的主流轴，例如+x；全模不需对称面");
+        if(!p.full&&!p.sym.matches("[xyz]"))throw new IOException("半模需symmetry_axis=x/y/z及真实平面坐标；完整模型给domain_mode=full");
         p.flowIndex=GeometryBounds.axis(p.flow.substring(1));p.symIndex=p.full?-1:GeometryBounds.axis(p.sym);if(!p.full&&p.flowIndex==p.symIndex)throw new IOException("此半模流程要求来流平行于对称面，不支持侧滑或来流垂直对称面");
         p.direction=new double[]{0,0,0};p.direction[p.flowIndex]=p.flow.startsWith("+")?1:-1;
         if(a.containsKey("flow_direction")||a.containsKey("velocity_m_s")){p.direction=vector(a.get(a.containsKey("flow_direction")?"flow_direction":"velocity_m_s"));double norm=Math.hypot(Math.hypot(p.direction[0],p.direction[1]),p.direction[2]);if(!Double.isFinite(norm)||norm<=0)throw new IOException("flow_direction须非零有限矢量");for(int k=0;k<3;k++)p.direction[k]/=norm;if((!p.full&&Math.abs(p.direction[p.symIndex])>1e-10)||p.direction[p.flowIndex]*(p.flow.startsWith("+")?1:-1)<=0)throw new IOException("明确flow_direction须平行对称面且与所选主流轴同向，未覆盖明确迎角");}
-        p.plane=p.full?0:finite(a,"symmetry_plane_m");finite(a,"mach");finite(a,"altitude_m");positive(a,"target_yplus",Double.NaN);
-        if(!a.containsKey("target_yplus")||!(a.get("execute_mesh") instanceof Boolean))throw new IOException("须给出target_yplus及execute_mesh布尔值");
+        p.plane=p.full?0:finite(a,"symmetry_plane_m");finite(a,"mach");finite(a,"altitude_m");
+        if(!(a.get("execute_mesh") instanceof Boolean))throw new IOException("请在动作中按当前指令填写 execute_mesh 布尔值。");
         for(GeometryPart part:s.get(SimulationPartManager.class).getLeafParts())if(part.getObjectKeyAsString().equals(a.get("body_id"))&&part instanceof MeshPart)p.body=(MeshPart)part;
-        if(p.body==null||!cad(p.body)||!p.body.isClosed()||!p.body.isManifold())throw new IOException("body_id须是当前仿真内封闭流形CAD实体；不对开放或离散面自动修形");
+        if(p.body==null)throw new IOException("body_id需要实际 Parts 下的 CAD 部件 ID。若只有 3D-CAD Body，请先查 action_help=create_parts_from_cad，以 model_id 和 body_ids 创建关联部件，再用返回的 Part ID。");
+        if(!cad(p.body)||!p.body.isClosed()||!p.body.isManifold())throw new IOException("body_id须是当前仿真内封闭流形CAD实体；不对开放或离散面自动修形");
         p.prefix=text(a,"name_prefix","External_Aero");if(!p.prefix.matches("[\\p{L}_][\\p{L}\\p{N}_ .-]{0,45}"))throw new IOException("name_prefix格式无效");
         p.profile=text(a,"profile","steady_compressible_sa");p.meshType=text(a,"mesh_type","polyhedral");if(!Set.of("polyhedral","trimmed").contains(p.meshType))throw new IOException("mesh_type必须polyhedral/trimmed");
         if(a.containsKey("replace_existing_mesh_controls")&&!(a.get("replace_existing_mesh_controls") instanceof Boolean))throw new IOException("replace_existing_mesh_controls须布尔值");
@@ -98,9 +138,13 @@ final class ExternalAeroWorkflow {
         double temperature=((Number)expected.get("static_temperature_K")).doubleValue(),pressure=((Number)expected.get("absolute_static_pressure_Pa")).doubleValue();
         double mu=positive(a,"dynamic_viscosity_Pa_s",1.716e-5*Math.pow(temperature/273.15,1.5)*(273.15+110.4)/(temperature+110.4));
         p.recommendation=EngineeringDefaults.recommend(p.L,finite(a,"mach"),null,((Number)expected.get("speed_m_s")).doubleValue(),pressure/(287.05287*temperature),mu,positive(a,"target_yplus",1));
+        if(!a.containsKey("target_yplus"))p.assumptions.add("近壁估算采用缺省 y⁺=1。显式给定的首层厚度优先，实际 y⁺ 由求解后的壁面场验证。");
         p.assumptions.add("近壁初值使用与原生工况动作一致的明确/ISA静温、绝对静压、速度；黏度为明确值或该温度空气Sutherland估算，实际y+仍需求解。若已有非标准材料法，需另核其实际黏度。");
         if(!(p.recommendation.get("near_wall") instanceof Map))throw new IOException("当前工况无法产生近壁初值；先提供受支持的Mach/高度或明确完整物性");
         for(String key:List.of("base_size_m","wing_target_m","wing_min_m","farfield_target_m","maximum_cell_m","nearfield_size_m","first_layer_m","growth_ratio","surface_growth","volume_growth","curvature_points","prism_layers","chord_tolerance_m","surface_tolerance_m","angle_deg"))if(a.containsKey(key))positive(a,key,Double.NaN);
+        if(MeshingProfiles.QUALITY_KEYS.stream().anyMatch(a::containsKey))
+            MeshingProfiles.validateQuality(a,p.mesh==null || p.mesh.getMeshers().hasMesher(star.resurfacer.ResurfacerAutoMesher.class)!=null,
+                p.mesh==null?p.meshType.equals("polyhedral"):p.mesh.getMeshers().hasMesher(star.dualmesher.DualAutoMesher.class)!=null);
         if(positive(a,"wing_min_m",p.L/1000)>positive(a,"wing_target_m",p.L/100))throw new IOException("翼面最小尺寸不能大于目标尺寸");
         if(positive(a,"wing_min_m",p.L/1000)>positive(a,"farfield_target_m",p.D))throw new IOException("全局最小尺寸不能大于远场目标尺寸");
         Map<?,?> near=(Map<?,?>)p.recommendation.get("near_wall");
@@ -189,10 +233,19 @@ final class ExternalAeroWorkflow {
     }
     private static boolean matches(Map<?,?> a,String key,ClientServerObject object){return !a.containsKey(key)||(object!=null&&Objects.equals(String.valueOf(a.get(key)),object.getObjectKeyAsString()));}
 
-    private static double activeSize(PartsRelativeOrAbsoluteSize value,double base){return value.getRelativeOrAbsoluteOption().getSelected()==RelativeOrAbsoluteOption.ABSOLUTE?value.getAbsoluteSizeValue().getInternalValue():base*value.getRelativeSizeScalar().getInternalValue()/100.;}
+    static double activeSize(PartsRelativeOrAbsoluteSize value,double base){return value.getRelativeOrAbsoluteOption().getSelected()==RelativeOrAbsoluteOption.ABSOLUTE?value.getAbsoluteSizeValue().getInternalValue():base*value.getRelativeSizeScalar().getInternalValue()/100.;}
     private static void matchingOverride(Map<?,?> action,String key,double actual)throws IOException {if(!action.containsKey(key))return;double requested=positive(action,key,Double.NaN);if(!Double.isFinite(actual)||Math.abs(requested-actual)>Math.max(1e-12,Math.abs(actual)*1e-8))throw new IOException("recreate_region保留当前网格策略，明确参数"+key+"与实际当前值不一致：requested="+requested+", actual="+actual+"；请独立明确修改网格参数，不在区域重建中替换策略");}
     private static Map<String,Object> meshStrategy(AutoMeshOperation mesh)throws Exception {Map<String,Object> state=new LinkedHashMap<>();state.put("mesh_id",mesh.getObjectKeyAsString());state.put("meshers",mesh.getMeshersCollection().stream().map(o->o.getClass().getName()).sorted().toList());state.put("defaults",MeshingProfiles.describe(mesh));state.put("prisms",mesh.hasPrismMesher()?actualPrisms(mesh):Map.of("enabled",false));List<Object> controls=new ArrayList<>();for(CustomMeshControl control:mesh.getCustomMeshControls().getObjects())controls.add(Map.of("id",control.getObjectKeyAsString(),"type",control.getClass().getName(),"name",control.getPresentationName(),"enabled",control.getEnableControl()));state.put("controls",controls);return state;}
     private static void validatePreservedMesh(Simulation s,Plan p,Map<?,?> a)throws Exception {
+        if(MeshingProfiles.QUALITY_KEYS.stream().anyMatch(a::containsKey)){
+            var current=MeshingProfiles.qualityOptions(p.mesh);
+            for(String key:MeshingProfiles.QUALITY_KEYS)if(a.containsKey(key)){
+                Object actual=current.get(key),want=a.get(key);
+                boolean same=actual instanceof Number n && want instanceof Number w ?
+                    Double.compare(n.doubleValue(),w.doubleValue())==0:Objects.equals(actual,want);
+                if(!same)throw new IOException("重建区域要求沿用已有网格，当前 "+key+"="+actual+" 与指定值不同。");
+            }
+        }
         AutoMeshDefaultValuesManager values=p.mesh.getDefaultValues();double base=values.get(BaseSize.class).getInternalValue();matchingOverride(a,"base_size_m",base);matchingOverride(a,"farfield_target_m",activeSize(values.get(PartsTargetSurfaceSize.class),base));matchingOverride(a,"maximum_cell_m",activeSize(values.get(MaximumCellSize.class),base));matchingOverride(a,"surface_growth",values.get(SurfaceGrowthRate.class).getGrowthRate());matchingOverride(a,"curvature_points",values.get(SurfaceCurvature.class).getNumPointsAroundCircle());if(a.containsKey("volume_growth"))matchingOverride(a,"volume_growth",values.get(PartsTetPolyGrowthRate.class).getGrowthRate());
         if(a.containsKey("prism_layers")||a.containsKey("first_layer_m")||a.containsKey("growth_ratio")){if(!p.mesh.hasPrismMesher())throw new IOException("区域重建不隐式添加棱柱网格器");Map<String,Object> prism=actualPrisms(p.mesh);matchingOverride(a,"prism_layers",((Number)prism.get("layers")).doubleValue());matchingOverride(a,"first_layer_m",((Number)prism.get("first_layer_m")).doubleValue());if(a.containsKey("growth_ratio")){int layers=((Number)prism.get("layers")).intValue();double h=((Number)prism.get("first_layer_m")).doubleValue(),total=SimulationActions.prismTotal(layers,h,a.get("growth_ratio"));matchingOverride(Map.of("total",total),"total",((Number)prism.get("total_thickness_m")).doubleValue());}}
         boolean wall=false,near=false;for(CustomMeshControl control:p.mesh.getCustomMeshControls().getObjects()){if(control.getGeometryObjects().hasQuery()&&(control.getPresentationName().equals(p.prefix+"_Wall")||control.getPresentationName().equals(p.prefix+"_Outer")))throw new IOException("当前表面控制使用动态查询，未覆盖原策略："+control.getObjectKeyAsString());if(control instanceof SurfaceCustomMeshControl&&control.getPresentationName().equals(p.prefix+"_Wall")){wall=true;matchingOverride(a,"wing_target_m",activeSize(control.getCustomValues().get(PartsTargetSurfaceSize.class),base));matchingOverride(a,"wing_min_m",activeSize(control.getCustomValues().get(PartsMinimumSurfaceSize.class),base));}if(control instanceof VolumeCustomMeshControl&&control.getPresentationName().equals(p.prefix+"_Nearfield")){near=true;matchingOverride(a,"nearfield_size_m",activeSize(control.getCustomValues().get(VolumeControlSize.class),base));}}
@@ -261,7 +314,7 @@ final class ExternalAeroWorkflow {
             if(!(actual.get("completion_snapshot") instanceof Map))throw new IOException("该保存事务没有当前状态验证快照，不能仅凭旧readiness提前结束");
             if(!Objects.equals(recommended.get("body_id"),actual.get("body_id")))throw new IOException("所选CAD与保存事务不一致");
             Map<?,?> flow=completionStep(actual,"flow_conditions");if(!Boolean.TRUE.equals(flow.get("conditions_verified"))||!(flow.get("actual") instanceof Map))throw new IOException("缺少逐项SI工况读回证明");
-            Map<String,Object> current=completionSnapshot(s,actual);result.put("current",current);verifyCompletionParameters(recommended,actual,current,flow,incomplete);
+            Map<String,Object> current=completionSnapshot(s,actual);result.put("current",current);verifyCompletionParameters(AeroIncidence.resolve(recommended,""),actual,current,flow,incomplete);
             compareCompletion(actual.get("completion_snapshot"),current,"current",incomplete);
             compareCompletion(flow.get("actual"),current.get("flow_conditions"),"flow_conditions",incomplete);compareCompletion(actual.get("domain_bounds_m"),current.get("domain_bounds_m"),"domain_bounds_m",incomplete);
             Map<?,?> physics=completionStep(actual,"physics_profile");if(!(physics.get("actual") instanceof Map))incomplete.add("缺少完整物理模型原生读回");else compareCompletion(physics.get("actual"),current.get("physics_profile"),"physics_profile",incomplete);
@@ -338,10 +391,18 @@ final class ExternalAeroWorkflow {
     }
 
     static Map<String,Object> execute(Simulation s,Map<?,?> a,ClientServerObject target)throws Exception {
-        if(target!=s)throw new IOException("prepare_external_aero目标不是当前仿真");Plan p=prepare(s,a);RunState state=new RunState();
+        return execute(s,a,target,message -> {});
+    }
+
+    static Map<String,Object> execute(Simulation s,Map<?,?> a,ClientServerObject target,java.util.function.Consumer<String> notify)throws Exception {
+        return execute(s,a,target,notify,"");
+    }
+
+    static Map<String,Object> execute(Simulation s,Map<?,?> a,ClientServerObject target,java.util.function.Consumer<String> notify,String goal)throws Exception {
+        if(target!=s)throw new IOException("prepare_external_aero目标不是当前仿真");a=AeroIncidence.resolve(a,"");Plan p=prepare(s,a);RunState state=new RunState();
         synchronized(ACTIVE){if(ACTIVE.containsKey(s))throw new IOException("当前仿真已有外流场流程执行中");ACTIVE.put(s,state);}
         List<Map<String,Object>> steps=new ArrayList<>();List<String> changes=new ArrayList<>();Map<String,Object> out=new LinkedHashMap<>();
-        int iteration=s.getSimulationIterator().getCurrentIteration();out.put("workflow","prepare_external_aero");out.put("requested_action",text(a,"type","prepare_external_aero"));out.put("mode",p.mode);out.put("iteration_before",iteration);out.put("steps",steps);out.put("changes",changes);out.put("assumptions",p.assumptions);out.put("recovery_plan",p.recovery);out.put("stage","domain");
+        int iteration=s.getSimulationIterator().getCurrentIteration();out.put("workflow","prepare_external_aero");out.put("requested_action",text(a,"type","prepare_external_aero"));out.put("mode",p.mode);out.put("iteration_before",iteration);if(a.containsKey("angle_of_attack_deg")){out.put("angle_of_attack_deg",a.get("angle_of_attack_deg"));if(a.containsKey("positive_incidence_axis"))out.put("positive_incidence_axis",a.get("positive_incidence_axis"));}out.put("steps",steps);out.put("changes",changes);out.put("assumptions",p.assumptions);out.put("recovery_plan",p.recovery);out.put("stage","domain");
         try {
             Units metre=(Units)s.getUnitsManager().getObject("m");SimulationPartManager manager=s.get(SimulationPartManager.class);
             checkpoint(state);
@@ -354,6 +415,7 @@ final class ExternalAeroWorkflow {
             out.put("stage","cad_boolean");if(p.subtract==null){p.subtract=(SubtractPartsOperation)s.get(MeshOperationManager.class).createSubtractPartsOperation(List.of(p.block,p.body));p.subtract.setPresentationName(p.prefix+"_Subtract");p.subtract.setTargetPart(p.block);}
             Map<String,Object> precision=new LinkedHashMap<>();precision.put("cad_boolean",true);precision.put("reference_length_m",p.L);for(String key:List.of("chord_tolerance_m","surface_tolerance_m","angle_deg"))if(a.containsKey(key))precision.put(key,a.get(key));
             steps.add(Map.of("step","cad_boolean_settings","actual",MeshingProfiles.configureNewBoolean(s,p.subtract,List.of(p.block,p.body),precision)));
+            notify.accept("STAR 正在计算流体域布尔差集。" );
             checkpoint(state);state.running=p.subtract;try{p.subtract.execute();flush(s);}finally{state.running=null;}
             if(p.subtract.isDirty()||p.subtract.getOutputPartObjects().size()!=1)throw new IOException("CAD减运算未生成唯一当前流体输出");
             MeshPart fluid=(MeshPart)p.subtract.getOutputPartObjects().iterator().next();if(!fluid.isClosed()||!fluid.isManifold())throw new IOException("CAD减运算输出不是封闭流形，未继续划网格");
@@ -381,7 +443,7 @@ final class ExternalAeroWorkflow {
             steps.add(Map.of("step","flow_conditions","actual",FlowConditions.execute(s,conditions,physics)));
             changes.add("来流/材料/参考压力/初始值及全部非空开放边界工况已按给定Mach、高度与显式覆盖写入并读回。");
             checkpoint(state);
-            out.put("stage","mesh_controls");if(p.mesh==null){List<String> meshers=new ArrayList<>(List.of("star.resurfacer.ResurfacerAutoMesher",p.meshType.equals("polyhedral")?"star.dualmesher.DualAutoMesher":"star.trimmer.TrimmerAutoMesher","star.prismmesher.PrismAutoMesher"));p.mesh=s.get(MeshOperationManager.class).createAutoMeshOperation(meshers,List.of(fluid));p.mesh.setPresentationName(p.prefix+"_Mesh");}
+            out.put("stage","mesh_controls");boolean newMesh=p.mesh==null; if(newMesh){List<String> meshers=new ArrayList<>(List.of("star.resurfacer.ResurfacerAutoMesher",p.meshType.equals("polyhedral")?"star.dualmesher.DualAutoMesher":"star.trimmer.TrimmerAutoMesher","star.prismmesher.PrismAutoMesher"));p.mesh=s.get(MeshOperationManager.class).createAutoMeshOperation(meshers,List.of(fluid));p.mesh.setPresentationName(p.prefix+"_Mesh");}
             else {if(!p.preserveMesh&&!p.mesh.hasPrismMesher()){List<String> meshers=new ArrayList<>();for(MesherBase mesher:p.mesh.getMeshersCollection())meshers.add(mesher.getClass().getName());meshers.add("star.prismmesher.PrismAutoMesher");p.mesh.getMeshers().setMeshersByNames(meshers);flush(s);if(!p.mesh.hasPrismMesher())throw new IOException("目标网格操作启用棱柱网格器后读回不一致");changes.add("按完整近壁配置要求为目标网格操作补齐棱柱网格器，保留原表面/体网格器。");}p.mesh.getInputGeometryObjects().setObjects(List.of(fluid));}
             if(p.preserveMesh){rebindPreservedMeshControls(s,p,roles);steps.add(Map.of("step","preserve_mesh_strategy","actual",meshStrategy(p.mesh)));changes.add("保留原自动网格操作、全部数值/网格器/棱柱/局部控制及开关，仅将既有翼面/外域控制绑定到当前真实面；旧体网格需重新生成。");}
             else {
@@ -389,7 +451,16 @@ final class ExternalAeroWorkflow {
             double base=positive(a,"base_size_m",p.L/4);p.mesh.getDefaultValues().get(BaseSize.class).setValueAndUnits(base,metre);
             Map<String,Object> defaults=new LinkedHashMap<>();defaults.put("type","configure_mesh_defaults");defaults.put("farfield_target_m",positive(a,"farfield_target_m",p.D));defaults.put("global_min_m",positive(a,"wing_min_m",p.L/1000));defaults.put("maximum_cell_m",positive(a,"maximum_cell_m",2*p.D));defaults.put("surface_growth",positive(a,"surface_growth",1.15));defaults.put("curvature_points",positive(a,"curvature_points",30));
             if(p.mesh.getMeshersCollection().stream().anyMatch(x->x instanceof star.dualmesher.DualAutoMesher))defaults.put("volume_growth",positive(a,"volume_growth",1.1));else if(a.containsKey("volume_growth"))throw new IOException("现有网格器不支持明确volume_growth，未静默忽略");
+            if(newMesh && p.meshType.equals("polyhedral")){
+                defaults.put("min_face_quality",.2);defaults.put("fix_bad_cells",true);
+                defaults.put("post_optimize",true);defaults.put("optimization_cycles",8);
+            }
+            for(String key:MeshingProfiles.QUALITY_KEYS)if(a.containsKey(key))defaults.put(key,a.get(key));
             steps.add(Map.of("step","mesh_defaults","actual",MeshingProfiles.execute(s,defaults,p.mesh)));
+            if(MeshingProfiles.QUALITY_KEYS.stream().anyMatch(defaults::containsKey)){
+                out.put("mesh_quality_controls",MeshingProfiles.qualityOptions(p.mesh));
+                changes.add("原生网格质量控制："+out.get("mesh_quality_controls"));
+            }
             Map<?,?> wallRecommendation=(Map<?,?>)p.recommendation.get("near_wall");int layers=(int)positive(a,"prism_layers",((Number)wallRecommendation.get("layers")).doubleValue());
             if(a.containsKey("prism_layers")&&((Number)a.get("prism_layers")).doubleValue()!=layers)throw new IOException("prism_layers须整数");
             double h=positive(a,"first_layer_m",((Number)wallRecommendation.get("first_layer_full_thickness_m")).doubleValue()),r=positive(a,"growth_ratio",1.2);double total=SimulationActions.prismTotal(layers,h,r);
@@ -404,7 +475,9 @@ final class ExternalAeroWorkflow {
             }
             flush(s);checkpoint(state);
             boolean meshed=Boolean.TRUE.equals(a.get("execute_mesh"));
-            if(meshed){out.put("stage","execute_mesh");state.running=p.mesh;try{p.mesh.execute();flush(s);}finally{state.running=null;}if(p.mesh.isDirty())throw new IOException("原生网格执行后仍过期，未确认完成");awaitVolumeReadback(s,state);out.put("quality_snapshot",MeshQualitySnapshot.inspect(s,p.full?null:p.sym,p.full?null:p.plane));changes.add("已在全部几何/边界/物理/数值设置后执行一次网格；质量及真实对称面位置见独立读数。");}
+            if(meshed){notify.accept("STAR 正在生成网格："+p.mesh.getPresentationName());out.put("stage","execute_mesh");state.running=p.mesh;try{p.mesh.execute();flush(s);}finally{state.running=null;}if(p.mesh.isDirty())throw new IOException("原生网格执行后仍过期，未确认完成");notify.accept("网格已生成，正在读取单元数、对称面和近壁质量。" );awaitVolumeReadback(s,state);state.running=p.mesh;
+                try {out.put("quality_snapshot",SkewRepair.afterMesh(s,p.mesh,p.full?null:p.sym,p.full?null:p.plane,a.containsKey("curvature_points")?goal+" curvature_points":goal,notify,()->state.cancelled));}
+                finally {state.running=null;}changes.add("已在全部几何/边界/物理/数值设置后生成网格并复核质量；修整前后对比及真实对称面位置见读数。");}
             if(meshed)cleanupBoundaries(s,p.region,generatedBoundaryIds,ids(boundaries.values()),out,steps,changes,"after_meshing");
             int after=s.getSimulationIterator().getCurrentIteration();if(after!=iteration)throw new IOException("外流场设置流程意外改变求解迭代数");
             out.put("prism_enabled",p.mesh.hasPrismMesher());out.put("prism_settings",p.mesh.hasPrismMesher()?actualPrisms(p.mesh):Map.of("enabled",false));
@@ -486,7 +559,7 @@ final class ExternalAeroWorkflow {
         return result;
     }
     private static Class<? extends BoundaryType> boundaryType(String role)throws IOException {switch(role){case"wall":return WallBoundary.class;case"symmetry":return SymmetryBoundary.class;case"velocity_inlet":return InletBoundary.class;case"pressure_outlet":return PressureBoundary.class;case"freestream":return FreeStreamBoundary.class;default:throw new IOException("未知边界角色");}}
-    private static Map<String,Object> physicsParameters(Map<?,?> a,Plan p){Map<String,Object> profile=new LinkedHashMap<>();profile.put("type","configure_physics_profile");profile.put("profile",p.profile);profile.put("space_dimension",3);profile.put("target_yplus",a.get("target_yplus"));if(a.containsKey("replace_conflicting_models"))profile.put("replace_conflicting_models",a.get("replace_conflicting_models"));return profile;}
+    private static Map<String,Object> physicsParameters(Map<?,?> a,Plan p){Map<String,Object> profile=new LinkedHashMap<>();profile.put("type","configure_physics_profile");profile.put("profile",p.profile);profile.put("space_dimension",3);if(a.containsKey("target_yplus"))profile.put("target_yplus",a.get("target_yplus"));if(a.containsKey("replace_conflicting_models"))profile.put("replace_conflicting_models",a.get("replace_conflicting_models"));return profile;}
     private static Map<String,Object> flowParameters(Map<?,?> a,Plan p,List<String> ids){Map<String,Object> conditions=new LinkedHashMap<>();conditions.put("type","configure_flow_conditions");conditions.put("mach",a.get("mach"));conditions.put("altitude_m",a.get("altitude_m"));conditions.put("flow_direction",vector(p.direction));conditions.put("boundary_ids",ids);for(String key:List.of("static_temperature_K","static_pressure_Pa","speed_m_s","velocity_m_s","reference_pressure_Pa","turbulent_viscosity_ratio","turbulence_intensity","dynamic_viscosity_Pa_s"))if(a.containsKey(key))conditions.put(key,a.get(key));return conditions;}
     private static Map<String,Object> boundaryReceipt(Map<String,Boundary> boundaries){Map<String,Object> result=new LinkedHashMap<>();for(Map.Entry<String,Boundary>b:boundaries.entrySet())result.put(b.getKey(),Map.of("id",b.getValue().getObjectKeyAsString(),"type",b.getValue().getBoundaryType().getClass().getName(),"surfaces",b.getValue().getPartSurfaceGroup().getObjects().stream().map(PartSurface::getQualifiedName).toList()));return result;}
     /** Read actual native values so subsequent turns need not infer prism configuration
@@ -496,7 +569,7 @@ final class ExternalAeroWorkflow {
     }
     private static void configurePrisms(Simulation s,AutoMeshOperation mesh,int layers,double first,double total)throws IOException {PrismAutoMesher mesher=mesh.getMeshers().hasMesher(PrismAutoMesher.class);mesher.getPrismStretchingFunction().setSelected(PrismStretchingFunction.GEOMETRIC_PROGRESSION);mesher.getPrismStretchingOption().setSelected(PrismStretchingOption.WALL_THICKNESS);Units m=(Units)s.getUnitsManager().getObject("m");mesh.getDefaultValues().get(NumPrismLayers.class).setNumLayers(layers);mesh.getDefaultValues().get(PrismThickness.class).setAbsoluteSize(total,m);mesh.getDefaultValues().get(PrismWallThickness.class).setValueAndUnits(first,m);flush(s);if(mesh.getDefaultValues().get(NumPrismLayers.class).getNumLayers()!=layers||Math.abs(mesh.getDefaultValues().get(PrismThickness.class).getAbsoluteSizeValue().getInternalValue()-total)>Math.max(1e-14,total*1e-9)||Math.abs(mesh.getDefaultValues().get(PrismWallThickness.class).getInternalValue()-first)>Math.max(1e-14,first*1e-9))throw new IOException("棱柱层数/完整首层/总厚读回不一致");}
     private static Set<String> ids(Collection<? extends ClientServerObject> objects){Set<String> keys=new HashSet<>();for(ClientServerObject object:objects)keys.add(object.getObjectKeyAsString());return keys;}
-    private static void select(Simulation s,CustomMeshControl c,Collection<? extends GeometryObject> pick)throws IOException {DynamicQuerySelectorInput old=c instanceof SurfaceCustomMeshControl?((SurfaceCustomMeshControl)c).getGeometryObjectsInput():((VolumeCustomMeshControl)c).getGeometryObjectsInput();c.setGeometryObjectsInput(DynamicQuerySelectorInput.builder(old).descriptor(old.getModelDescriptor().cloneBuilder().selected(pick).build()).build());flush(s);if(!ids(c.getGeometryObjects().getObjects()).equals(ids(pick)))throw new IOException("局部网格控制选面读回不一致："+c.getPresentationName()+", requested="+ids(pick)+", actual="+ids(c.getGeometryObjects().getObjects()));}
+    static void select(Simulation s,CustomMeshControl c,Collection<? extends GeometryObject> pick)throws IOException {DynamicQuerySelectorInput old=c instanceof SurfaceCustomMeshControl?((SurfaceCustomMeshControl)c).getGeometryObjectsInput():((VolumeCustomMeshControl)c).getGeometryObjectsInput();c.setGeometryObjectsInput(DynamicQuerySelectorInput.builder(old).descriptor(old.getModelDescriptor().cloneBuilder().selected(pick).build()).build());flush(s);if(!ids(c.getGeometryObjects().getObjects()).equals(ids(pick)))throw new IOException("局部网格控制选面读回不一致："+c.getPresentationName()+", requested="+ids(pick)+", actual="+ids(c.getGeometryObjects().getObjects()));}
     private static void surfaceControl(Simulation s,AutoMeshOperation mesh,String name,List<PartSurface> faces,double target,double min,boolean disable)throws IOException {SurfaceCustomMeshControl c=null;for(CustomMeshControl old:mesh.getCustomMeshControls().getObjects())if(old.getPresentationName().equals(name)){if(!(old instanceof SurfaceCustomMeshControl))throw new IOException("同名局部控制类型不匹配");c=(SurfaceCustomMeshControl)old;}if(c==null){c=mesh.getCustomMeshControls().createSurfaceControl();c.setPresentationName(name);}select(s,c,faces);c.setEnableControl(true);c.getCustomConditions().get(PartsCustomizePrismMesh.class).getCustomPrismOptions().setSelected(disable?PartsCustomPrismsOption.DISABLE:PartsCustomPrismsOption.PARENT);if(!disable){c.getCustomConditions().get(PartsTargetSurfaceSizeOption.class).setSelected(PartsTargetSurfaceSizeOption.CUSTOM);c.getCustomConditions().get(PartsMinimumSurfaceSizeOption.class).setSelected(PartsMinimumSurfaceSizeOption.CUSTOM);Units m=(Units)s.getUnitsManager().getObject("m");c.getCustomValues().get(PartsTargetSurfaceSize.class).setAbsoluteSize(target,m);c.getCustomValues().get(PartsMinimumSurfaceSize.class).setAbsoluteSize(min,m);}flush(s);}
     private static void nearfield(Simulation s,AutoMeshOperation mesh,String prefix,Map<String,Object> bounds,String sym,double plane,String side,double L,double size)throws IOException {String boxName=prefix+"_Nearfield_Box";SimpleBlockPart box=null;for(GeometryPart part:s.get(SimulationPartManager.class).getParts())if(part.getPresentationName().equals(boxName)){if(!(part instanceof SimpleBlockPart))throw new IOException("同名近翼域不是块部件");box=(SimpleBlockPart)part;}if(box==null){box=s.get(MeshPartFactory.class).createNewBlockPart(s.get(SimulationPartManager.class));box.setPresentationName(boxName);}double[] lo=values(bounds,"min_m"),hi=values(bounds,"max_m");for(int k=0;k<3;k++){lo[k]-=.25*L;hi[k]+=.25*L;}if(sym!=null&&!sym.isBlank()){int axis=GeometryBounds.axis(sym);if(side.equals("positive"))lo[axis]=plane;else hi[axis]=plane;}Units m=(Units)s.getUnitsManager().getObject("m");box.getCorner1().setCoordinate(m,m,m,new DoubleVector(lo));box.getCorner2().setCoordinate(m,m,m,new DoubleVector(hi));box.rebuildSimpleShapePart();VolumeCustomMeshControl c=null;for(CustomMeshControl old:mesh.getCustomMeshControls().getObjects())if(old.getPresentationName().equals(prefix+"_Nearfield")){if(!(old instanceof VolumeCustomMeshControl))throw new IOException("同名近翼控制不是体控制");c=(VolumeCustomMeshControl)old;}if(c==null){c=mesh.getCustomMeshControls().createVolumeControl();c.setPresentationName(prefix+"_Nearfield");}select(s,c,List.of(box));c.setEnableControl(true);if(mesh.getMeshersCollection().stream().anyMatch(x->x instanceof star.dualmesher.DualAutoMesher))c.getCustomConditions().get(star.dualmesher.VolumeControlDualMesherSizeOption.class).setVolumeControlDualMesherSizeOption(true);else c.getCustomConditions().get(star.trimmer.VolumeControlTrimmerSizeOption.class).setVolumeSourceTrimmerSizeOption(true);c.getCustomValues().get(VolumeControlSize.class).setAbsoluteSize(size,m);flush(s);}
 }

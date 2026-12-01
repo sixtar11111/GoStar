@@ -18,11 +18,38 @@ final class SimulationActions {
     private final Map<String,String> states=new LinkedHashMap<>();
     private volatile boolean stopped;
     private volatile boolean solving;
+    java.util.function.Supplier<java.util.function.Consumer<String>> progress=() -> message -> {};
     private boolean solverUsed;
     private Map<String,Object> solverMeshCheck=Map.of();
     private volatile MeshOperation running;
+    /** Independent fluid volumes on both sides of a connected internal-interface layout. */
+    private boolean coupledFluidVolumes(List<GeometryPart> parts) {
+        if(parts.size()<2)return false;
+        Set<GeometryPart> selected=new HashSet<>(parts);
+        Map<GeometryPart,Set<GeometryPart>> links=new HashMap<>();
+        for(var candidate:sim.getInterfaceManager().getObjects()){
+            if(!(candidate instanceof BoundaryInterface link) || !(link.getInterfaceType() instanceof InternalInterface)
+                || !link.getEnabled() || link.getRegion0()==null || link.getRegion1()==null
+                || link.getRegion0().equals(link.getRegion1()))continue;
+            var first=link.getRegion0().getPartGroup().getObjects();
+            var second=link.getRegion1().getPartGroup().getObjects();
+            if(first.size()!=1 || second.size()!=1)continue;
+            GeometryPart left=first.iterator().next(),right=second.iterator().next();
+            if(selected.contains(left) && selected.contains(right)){
+                links.computeIfAbsent(left,k->new HashSet<>()).add(right);
+                links.computeIfAbsent(right,k->new HashSet<>()).add(left);
+            }
+        }
+        Set<GeometryPart> visited=new HashSet<>();
+        Deque<GeometryPart> pending=new ArrayDeque<>(List.of(parts.get(0)));
+        while(!pending.isEmpty()){
+            var part=pending.removeFirst();
+            if(visited.add(part))pending.addAll(links.getOrDefault(part,Set.of()));
+        }
+        return visited.equals(selected);
+    }
     static final Set<String> TYPES=new HashSet<>(Set.of("create_block","import_cad","create_volume_mesh","create_subtract","create_regions","execute_boolean","set_part_selection","run_solver","delete_object","update_block","rename_object","split_surfaces","set_prism_mesher","configure_prism_layers"));
-    static { TYPES.addAll(ExtendedActions.TYPES);TYPES.addAll(CommonActions060.TYPES);TYPES.addAll(AerodynamicReports.TYPES);TYPES.addAll(NativeGeometryRepair.TYPES);TYPES.add("configure_mesh_defaults");TYPES.add("configure_boolean");TYPES.addAll(Set.of("configure_physics_profile","configure_external_physics","configure_flow_conditions","prepare_external_aero","repair_external_aero","create_parts_from_cad")); }
+    static { TYPES.add(SurfaceFieldExport.ACTION);TYPES.addAll(ExtendedActions.TYPES);TYPES.addAll(CommonActions060.TYPES);TYPES.addAll(AerodynamicReports.TYPES);TYPES.addAll(NativeGeometryRepair.TYPES);TYPES.add("configure_mesh_defaults");TYPES.add("configure_boolean");TYPES.addAll(Set.of("configure_physics_profile","configure_external_physics","configure_flow_conditions","prepare_external_aero","repair_external_aero","create_parts_from_cad")); }
     SimulationActions(Simulation sim){this.sim=sim;this.extended=new ExtendedActions(sim,objects);this.common=new CommonActions060(sim,objects);this.aerodynamic=new AerodynamicReports(sim,objects);}
     void refresh() {
         objects.clear();states.clear();add(sim);
@@ -46,7 +73,9 @@ final class SimulationActions {
         if(o instanceof PartSurface){m.put("part_id",((PartSurface)o).getPart().getObjectKeyAsString());Boundary b=((PartSurface)o).hasBoundary();m.put("boundary_id",b==null?null:b.getObjectKeyAsString());}
         if(o instanceof Boundary){m.put("boundary_type",((Boundary)o).getBoundaryType().getClass().getName());m.put("region_id",((Boundary)o).getRegion().getObjectKeyAsString());m.put("surface_ids",ids(((Boundary)o).getPartSurfaceGroup().getObjects()));m.put("query",String.valueOf(((Boundary)o).getPartSurfaceGroup().getQuery()));}
         if(o instanceof SimpleBlockPart){SimpleBlockPart b=(SimpleBlockPart)o;m.put("min_m",Arrays.asList(b.getCorner1().getSIValue().get(0),b.getCorner1().getSIValue().get(1),b.getCorner1().getSIValue().get(2)));m.put("max_m",Arrays.asList(b.getCorner2().getSIValue().get(0),b.getCorner2().getSIValue().get(1),b.getCorner2().getSIValue().get(2)));}
-        if(o instanceof Region){Region region=(Region)o;m.put("part_ids",ids(region.getPartGroup().getObjects()));
+        if(o instanceof Region){Region region=(Region)o;var frame = RotatingRegion.snapshot(region);m.put("reference_frame",frame);
+            if(frame.containsKey("rpm"))try{m.put("rotor_assembly",new RotorAssembly(sim,region).snapshot());}
+            catch(IOException e){m.put("rotor_assembly_unavailable",e.getMessage());}m.put("part_ids",ids(region.getPartGroup().getObjects()));
             m.put("owned_boundary_ids",ids(region.getBoundaryManager().getBoundaries()));
             m.put("region_delete_includes",List.of("this region","its owned boundary children","its volume mesh"));
             m.put("region_delete_preserves",Map.of("geometry_input_ids",ids(region.getPartGroup().getObjects()),"physics_continuum_id",region.getPhysicsContinuum()==null?"":region.getPhysicsContinuum().getObjectKeyAsString()));
@@ -54,9 +83,11 @@ final class SimulationActions {
         }
         if(o instanceof GeometryPart)m.putAll(geometryProductionState((GeometryPart)o));
         if(o instanceof PartSurface)m.putAll(geometryProductionState(((PartSurface)o).getPart()));
-        if(o==sim||o instanceof star.cadmodeler.CadModel||o instanceof star.cadmodeler.Body)m.putAll(CadPartCreation.describe(sim,o));extended.describe(o,m);if(o instanceof star.flow.ForceAndMomentBaseReport)m.put("aerodynamic_report",AerodynamicReports.snapshot((star.flow.ForceAndMomentBaseReport)o));m.putAll(common.describe(o));m.putAll(NativeGeometryRepair.describe(sim,o));m.putAll(MeshingProfiles.describe(o));if(o instanceof PhysicsContinuum||o instanceof Region){m.put("physics_profile",PhysicsProfiles.describe(o));m.put("flow_conditions",FlowConditions.describe(o));}
+        if(o==sim||o instanceof star.cadmodeler.CadModel||o instanceof star.cadmodeler.Body)m.putAll(CadPartCreation.describe(sim,o));extended.describe(o,m);if(o instanceof star.flow.ForceAndMomentBaseReport)m.put("aerodynamic_report",AerodynamicReports.snapshot((star.flow.ForceAndMomentBaseReport)o));m.putAll(common.describe(o));m.putAll(NativeGeometryRepair.describe(sim,o,false));m.putAll(MeshingProfiles.describe(o));if(o instanceof PhysicsContinuum||o instanceof Region){m.put("physics_profile",PhysicsProfiles.describe(o));m.put("flow_conditions",FlowConditions.describe(o));}
         try{m.putAll(WorkflowOperations.descriptorFields(o));}catch(Exception e){m.put("relation_read_error",e.toString());}
-        m.put("supported_actions",supportedActions(o));
+        List<String> actions=supportedActions(o);
+        if(m.containsKey("rotor_assembly"))actions.addAll(List.of(RotorAssembly.MOVE,RotorAssembly.GROUP,RotorRotation.ACTION,RotorAssembly.MESH));
+        m.put("supported_actions",actions);
         if(o instanceof GeometryPart&&!(o instanceof SimpleBlockPart)&&!(o instanceof MeshOperationPart))m.put("delete_policy","源几何仅用户明确点名删除才允许；修正/重建外域不得删除源CAD");
         if(o instanceof MeshOperationPart)m.put("delete_policy","生成部件需先解除引用并删除其所属布尔/生成操作，不直接删除所有者仍在的输出");
         List<String> deletionBlockers=blockers(o);m.put("deletion_blockers",deletionBlockers);
@@ -72,10 +103,13 @@ final class SimulationActions {
         if(o instanceof star.vis.Displayer&&!((star.vis.Displayer)o).canDelete())actions.remove("delete_object");
         if(o instanceof MeshPart)actions.add("split_surfaces");
         if(o instanceof SimpleBlockPart)actions.add("update_block");
-        if(o instanceof AutoMeshOperation)actions.addAll(Set.of("execute_mesh","set_part_selection","set_prism_mesher","configure_prism_layers","configure_mesh_defaults","create_mesh_control","limit_prisms_to_surfaces"));
+        if(o instanceof star.surfacewrapper.SurfaceWrapperAutoMeshOperation)actions.add(SurfaceWrapping.RUN);
+        if(o instanceof MeshPart)actions.addAll(List.of(RotorFluidPart.ACTION,PlanarStlCap.ACTION,SurfaceWrapping.ACTION));
+        if(o instanceof AutoMeshOperation)actions.addAll(Set.of("execute_mesh","improve_mesh_quality","set_part_selection","set_prism_mesher","configure_prism_layers","configure_mesh_defaults","create_mesh_control","limit_prisms_to_surfaces"));
         if(o instanceof SubtractPartsOperation)actions.addAll(Set.of("execute_boolean","set_part_selection","configure_boolean"));
         if(o instanceof Boundary)actions.addAll(Set.of("set_boundary_type","set_part_selection"));
-        if(o instanceof Region)actions.addAll(Set.of("cleanup_empty_boundaries","create_boundary","configure_external_physics","configure_physics_profile","configure_flow_conditions"));
+        if(o instanceof Boundary)actions.addAll(List.of("create_flow_interface",SurfaceFieldExport.ACTION));
+        if(o instanceof Region)actions.addAll(Set.of(RotatingRegion.ACTION,"cleanup_empty_boundaries","create_boundary","configure_external_physics","configure_physics_profile","configure_flow_conditions"));
         if(o instanceof PhysicsContinuum)actions.addAll(Set.of("configure_external_physics","configure_physics_profile","configure_flow_conditions"));
         if(o instanceof CustomMeshControl){actions.addAll(Set.of("set_object_selection","set_control_enabled"));if(o instanceof SurfaceCustomMeshControl)actions.addAll(Set.of("configure_surface_size","configure_surface_prisms"));if(o instanceof VolumeCustomMeshControl)actions.add("configure_volume_size");}
         if(ExtendedActions.partGroup(o)!=null)actions.add("set_object_selection");
@@ -143,7 +177,7 @@ final class SimulationActions {
     String actionIndex(){
         List<ClientServerObject> selected=new ArrayList<>();for(ClientServerObject o:objects.values())if(o==sim||o instanceof GeometryPart||o instanceof MeshOperation||o instanceof Region||o instanceof Boundary||o instanceof CustomMeshControl||o instanceof PhysicsContinuum||o instanceof star.vis.Scene||o instanceof star.vis.Displayer||o instanceof star.base.report.Report||o instanceof Part||o instanceof star.cadmodeler.CadModel)selected.add(o);
         selected.sort(Comparator.comparingInt(this::indexRank).thenComparing(ClientServerObject::getObjectKeyAsString));
-        StringBuilder out=new StringBuilder("动作目标简表（id与expected_state必须取自同一行；state不是id）。详情用operations query=真实id；此简表只提供定位，不替代执行前校验。\n"+repairEntry()+"\n");
+        StringBuilder out=new StringBuilder("动作目标简表（id与expected_state必须取自同一行；state不是id）。详情用operations query=真实id；此简表只提供定位，不替代执行前校验。\n"+repairEntry()+"\n"+SkewRepair.HELP+"\n");
         int emitted=0;for(ClientServerObject o:selected){Map<String,Object> row=new LinkedHashMap<>();row.put("id",o.getObjectKeyAsString());row.put("expected_state",states.get(o.getObjectKeyAsString()));row.put("name",o.getPresentationName());row.put("type",o.getClass().getSimpleName());String text=ConfigurationEngine.json(row);if(out.length()+text.length()>8500)break;out.append(text).append('\n');emitted++;}
         if(emitted<selected.size())out.append("简表其余").append(selected.size()-emitted).append("项省略；按类型/名称inspect operations分页读取。\n");return out.toString();
     }
@@ -156,7 +190,7 @@ final class SimulationActions {
     String inspect(String query,int offset,boolean includeState){
         List<Map<String,Object>> found=new ArrayList<>();Set<String> exact=exactMatchIds(query);
         Collection<ClientServerObject> candidates=objects.values();if(!exact.isEmpty()){List<ClientServerObject> direct=new ArrayList<>();for(String id:exact)direct.add(objects.get(id));candidates=direct;}
-        for(ClientServerObject o:candidates){Map<String,Object> m=describe(o);String text=ConfigurationEngine.json(m);if(!exact.isEmpty()||inspectionMatches(text,query)){String snapshot=ConfigurationEngine.stateToken(m);states.put(o.getObjectKeyAsString(),snapshot);Map<String,Object> stamped=new LinkedHashMap<>();stamped.put("id",o.getObjectKeyAsString());if(includeState){stamped.put("expected_state",snapshot);stamped.put("action_target",Map.of("id",o.getObjectKeyAsString(),"expected_state",snapshot));}stamped.putAll(m);found.add(stamped);}}
+        for(ClientServerObject o:candidates){Map<String,Object> m=describe(o);String text=ConfigurationEngine.json(m);if(!exact.isEmpty()||inspectionMatches(text,query)){String snapshot=ConfigurationEngine.stateToken(m);states.put(o.getObjectKeyAsString(),snapshot);Map<String,Object> stamped=new LinkedHashMap<>();stamped.put("id",o.getObjectKeyAsString());if(includeState){stamped.put("expected_state",snapshot);stamped.put("action_target",Map.of("id",o.getObjectKeyAsString(),"expected_state",snapshot));}stamped.putAll(m);if(!exact.isEmpty() && (o instanceof star.cadmodeler.CadModel || o instanceof star.cadmodeler.Body))stamped.putAll(NativeGeometryRepair.describe(sim,o));found.add(stamped);}}
         StringBuilder b=new StringBuilder("真实对象与选择/引用关系，共"+found.size()+"项（包含Simulation和表面，不是网格操作数量）；每个ID只有一个状态，offset="+offset+"\n");
         int pageSize=includeState?20:60;for(int i=offset;i<Math.min(found.size(),offset+pageSize);i++)b.append(ConfigurationEngine.json(found.get(i))).append('\n');
         if(offset+pageSize<found.size())b.append("继续 inspect scope=operations query="+query+" offset="+(offset+pageSize)+"\n");return b.toString();
@@ -192,23 +226,32 @@ final class SimulationActions {
     Set<String> existingObjectIds(Collection<String> ids){refresh();Set<String> found=new LinkedHashSet<>();for(String id:ids)if(objects.containsKey(id))found.add(id);return found;}
     String objectName(Object id){ClientServerObject o=objects.get(id);return o==null?"未命名对象":o.getPresentationName();}
     String expectedState(String id){return states.get(id);}
+    RotorRotation rotorRotation(Map<?,?> plan)throws IOException{
+        if(!(objects.get(String.valueOf(plan.get("id"))) instanceof Region region))throw new IOException("请选择布局中的旋转区域");
+        return new RotorRotation(sim,region,plan);
+    }
+    RotorGroup rotorGroup(Map<?,?> plan)throws IOException{
+        var object=objects.get(String.valueOf(plan.get("id")));
+        if(!(object instanceof Region region))throw new IOException("请选择当前仿真中的旋转区域");
+        return new RotorGroup(sim,region,plan);
+    }
     boolean currentState(String id,Object expected){ClientServerObject o=objects.get(id);return o!=null&&Objects.equals(expected,ConfigurationEngine.stateToken(describe(o)));}
-    static String contract(){return NativeGeometryRepair.contract()+CadPartCreation.contract()+PhysicsProfiles.contract()+FlowConditions.contract()+ExternalAeroWorkflow.contract()+ExtendedActions.contract()+CommonActions060.contract()+AerodynamicReports.contract()+" 通用actions（每阶段一个，与changes分开）：所有操作包含type,id,expected_state,reason；id为上述当前SIM目录对象ID，expected_state原样复制。"
+    static String contract(){return SurfaceFieldExport.HELP+NativeGeometryRepair.contract()+CadPartCreation.contract()+PhysicsProfiles.contract()+FlowConditions.contract()+ExternalAeroWorkflow.contract()+ExtendedActions.contract()+CommonActions060.contract()+AerodynamicReports.contract()+" 通用actions（每阶段一个，与changes分开）：所有操作包含type,id,expected_state,reason；id为上述当前SIM目录对象ID，expected_state原样复制。"
         +"create_block: id=simulation_actions的ID,name,min_m=[x,y,z],max_m=[x,y,z]；在Lab坐标系创建长方体外域，角点单位m，每轴min<max。先inspect geometry读取模型尺寸，按用户工况/流向/对称面要求选尺寸并在reason披露依据；未知对称面/流向须询问，不猜。创建后需create_subtract、execute_boolean、create_regions、create_volume_mesh与execute_mesh分阶段继续，不能把创建块当流体域已完成。"
         +"update_block: id=SimpleBlockPart,min_m,max_m；直接修改现有块的Lab米坐标，保留对象引用，后续布尔/网格需重新执行；不得将角点改好当网格已更新。"
         +"delete_object: id=GeometryPart/MeshOperation/Region/Report/Scene/Displayer及目录supported_actions列出的对象；必须用户要求删除或重建/重做/修正。读取deletion_blocker_details中的真实id，先inspect消费者；报告/派生部件/显示器可set_object_selection selection_ids=[]清空静态引用，或显式删除目标范围内可删除消费者，再删除目标；不级联删除无关对象，原始CAD除非用户明确点名删除否则保留。删除布尔操作同时移除其无引用输出部件，保留所有输入部件；生成部件应删除其所属布尔操作；删除Region会包含其边界及网格，保留输入几何和PhysicsContinuum。可选detach_static_references为布尔值、默认false；仅Region允许true：通过与repair相同的原生安全预检，仅解除PartDisplayer或AnalysisReport已验证静态选择中对此Region及其Boundary子对象的引用，保留消费者和其它选择，动态查询/managed/未知引用拒绝；不能用于其它对象或删除源CAD。返回deleted_id/name及reference_updates原生读回；无需模型逐个手动清空安全静态引用。"
         +"rename_object: id=部件/表面/区域/边界/网格操作/报告,name=新名称；不改变几何。"
         +"split_surfaces: id=MeshPart,angle_deg=(0,180)；按角度拆分该部件表面，可选selection_ids仅拆分指定PartSurface。允许已更新的布尔输出及已有区域/网格引用，归属关系不是删除阻塞；若geometry_current=false，须先按dirty_producer_operation_ids执行上游布尔并重读新面，不能拆分旧输出；STAR保留并更新引用，不需要删除布尔、区域或网格。仅对外域当前面拆分，避免把机翼也拆碎。随后inspect geometry query=surfaces:部件ID核实面坐标，并用create_boundary分配拆出的面；不根据面名猜方向。"
-        +"import_cad: id=simulation_actions的ID,path=用户明确给出的本机绝对STEP/IGES文件路径；只导入，不自动替换已有几何或划网格。"
-        +"configure_mesh_defaults: id=AutoMeshOperation，可逐项给farfield_target_m/global_min_m/maximum_cell_m/surface_growth/volume_growth(仅多面体)/curvature_points；只改指定项、不改BaseSize。configure_boolean: id=SubtractPartsOperation,cad_boolean=true/false；true另给绝对chord_tolerance_m/surface_tolerance_m/angle_deg，改变后必须execute_boolean、核验边界与网格输入再重划；不改原CAD。"
-        +"create_volume_mesh: id=simulation_actions的ID,name,part_ids=[真实GeometryPart ID],mesh_type=polyhedral或trimmed,prism=true/false,base_size_m=正数；参数必须根据用户需求确定，无显式尺寸时可先inspect recommendations取有依据初值；提供reference_length_m会补默认表面尺寸/过渡/曲率/体上限，仍保留显式base_size_m。use_recommended_defaults=false关闭此档，已有网格不得反复重置。仅创建不运行。"
-        +"configure_prism_layers: id=已启用Prism的AutoMeshOperation, layers=整数1..1000,first_layer_m=首层单元完整厚度(m)>0,growth_ratio=1..10。一次配置几何增长、首层厚度模式、层数及绝对总厚度T=h1*sum(r^i,i=0..n-1)，读回全部参数。增长率由这三个量隐式确定，不能在WALL_THICKNESS模式另写不活跃的stretching。可直接使用此接口，不必等待writable目录暴露数值。仅设置默认棱柱层；局部控制覆盖和边界类型仍须检查，按用户授权再execute_mesh。y+目标是估算不是网格质量证明；h1是单元全厚度，壁面到首层中心距离通常约h1/2，必须披露长度/物性/摩擦估算依据，不能声称保证y+=1。"
+        +"import_cad: id=simulation_actions的ID,path=用户明确给出的本机绝对STEP/IGES/STL文件路径；STL另给length_unit=m/cm/mm/in/ft，导入时合并重合顶点；只导入，不自动替换已有几何或划网格。"
+        +"configure_mesh_defaults: id=AutoMeshOperation，可单独或组合设置base_size_m（正数，单位米）/farfield_target_m/global_min_m/maximum_cell_m/surface_growth/volume_growth(仅多面体)/curvature_points，或 min_face_quality=0..0.2（表面重划器）、fix_bad_cells/post_optimize 布尔值及 optimization_cycles 正整数（多面体）；仅写指定项，相对尺寸按原百分比随基准尺寸缩放。configure_boolean: id=SubtractPartsOperation,cad_boolean=true/false；true另给绝对chord_tolerance_m/surface_tolerance_m/angle_deg，改变后必须execute_boolean、核验边界与网格输入再重划；不改原CAD。"
+        +"create_volume_mesh: id=simulation_actions的ID,name,part_ids=[真实GeometryPart ID],mesh_type=polyhedral或trimmed,prism=true/false,base_size_m=正数；参数必须根据用户需求确定，无显式尺寸时可先inspect recommendations取有依据初值；提供reference_length_m会补默认表面尺寸/过渡/曲率/体上限，仍保留显式base_size_m。独立转静双区的重合界面可指定part_by_part=true逐部件划分；已配对的一对独立区域默认启用。use_recommended_defaults=false关闭此档，已有网格不得反复重置。仅创建不运行。"
+        +"configure_prism_layers: id=已启用Prism的AutoMeshOperation, layers=整数1..1000,first_layer_m=首层单元完整厚度(m)>0,growth_ratio=1..10。一次配置几何增长、首层厚度模式、层数及绝对总厚度T=h1*sum(r^i,i=0..n-1)，读回全部参数。增长率由这三个量隐式确定，不能在WALL_THICKNESS模式另写不活跃的stretching。可直接使用此接口，不必等待writable目录暴露数值。仅设置默认棱柱层；局部控制覆盖和边界类型仍须检查，本轮修改使所属操作过期时继续execute_mesh，遵守只配置或保留原网格。y+目标是估算不是网格质量证明；h1是单元全厚度，壁面到首层中心距离通常约h1/2，必须披露长度/物性/摩擦估算依据，不能声称保证y+=1。"
         +"set_prism_mesher: id=已有AutoMeshOperation的ID,enabled=true/false；在原操作上添加/移除Prism Layer Mesher，保留其他网格器、输入和现有控制，不重建网格操作。即使Prism不存在也可启用。启用后重新inspect writable query=Prism设置层数/厚度等；此操作不执行网格，也不能保证实际y+。移除会删除该网格器的参数，只有用户明确要求移除时使用。"
-        +"create_regions: id=simulation_actions的ID,part_ids=[GeometryPart ID...]；仅无现有Region时从这些部件建立一个区域和逐表面边界，物理连续体随后由配置目录绑定；不能在已有区域的SIM中自动重建区域。"
+        +"create_regions: id=simulation_actions的ID,part_ids=[GeometryPart ID...]；仅无现有Region时操作；默认一个区域。可选one_region_per_part=true让各流体体积独立成区，均按表面分界，物理连续体随后由配置目录绑定；不能在已有区域的SIM中自动重建区域。"
         +"create_subtract: 可选cad_boolean、reference_length_m及绝对chord_tolerance_m/surface_tolerance_m/angle_deg；未指定模式时仅可用CAD实体输入默认CAD布尔，显式false保留；不能用离散共面重叠冒充几何正确。id=simulation_actions的ID,name,part_ids=[GeometryPart ID...],target_id=保留的外域/目标部件ID；创建减运算，不立即执行；不得猜目标。"
         +"execute_boolean: id=已有SubtractPartsOperation的ID；执行后重读目录，用户要求替换几何时继续显式重绑网格输入及边界，不能把导入成功当替换成功。"
         +"set_part_selection: id=已有AutoMeshOperation/SubtractPartsOperation或Boundary的ID,selection_ids=[真实ID...]；替换完整静态选择集合，拒绝查询驱动集合；网格/减运算只选GeometryPart，Boundary只选PartSurface。"
-        +"run_solver: 必填type=run_solver,id=simulation_actions真实ID,expected_state=该ID最新状态,steps=用户明确授权的1..100000整数,reason=理由。字面结构示例（其中ID/状态/步数必须替换为当前真实值）：{\"type\":\"run_solver\",\"id\":\"真实simulation_actions ID\",\"expected_state\":\"最新状态\",\"steps\":30,\"reason\":\"用户授权30步烟测\"}；仅用户明确指定运行步数时调用，保留当前解，不清场不改变迎角或收敛参数；使用现有物理设置分块step，既有停止条件可能提前结束。每个用户请求只执行一次此操作，不能循环追加步数；流动区域须有当前实际有限体积单元，关联几何的上游操作须更新，三维关联几何范围须与体网格范围一致。有效导入体网格不要求有AutoMeshOperation；范围一致仅为必要检查，不证明内部几何完全相同或网格收敛。完成步数不等于收敛。"
+        +"run_solver: 必填type=run_solver,id=simulation_actions真实ID,expected_state=该ID最新状态,steps=用户指定的1..100000整数；明确要求稳态求解、试算或气动仿真计算而未给步数时使用100,reason=理由。字面结构示例（其中ID/状态/步数必须替换为当前真实值）：{\"type\":\"run_solver\",\"id\":\"真实simulation_actions ID\",\"expected_state\":\"最新状态\",\"steps\":30,\"reason\":\"用户授权30步烟测\"}；明确要求求解且未给步数时直接执行本轮一次100步试算，用户给了数量或绝对目标则按其要求，保留当前解，不清场不改变迎角或收敛参数；使用现有物理设置分块step，既有停止条件可能提前结束。每个用户请求只执行一次此操作，不能循环追加步数；流动区域须有当前实际有限体积单元，关联几何的上游操作须更新，三维关联几何范围须与体网格范围一致。有效导入体网格不要求有AutoMeshOperation；范围一致仅为必要检查，不证明内部几何完全相同或网格收敛。完成步数不等于收敛。"
         +"以上操作使用当前插件选定SIM，执行前恢复副本、执行后保存及报告。不得迁移到其他SIM，不运行命令/外部宏；缺少工况/几何归属/单位必须说明或询问。";}
     private ClientServerObject target(Map<?,?> a)throws IOException {ClientServerObject o=objects.get(a.get("id"));if(o==null)throw new IOException("目标不属于当前SIM目录："+stateMismatch(String.valueOf(a.get("id")),a.get("expected_state")));return o;}
     private List<ClientServerObject> selected(Map<?,?> a,String key)throws IOException {
@@ -276,10 +319,10 @@ final class SimulationActions {
         try{List<ClientServerObject> found=resolveGeometry(query,false);if(found.size()!=1||!(found.get(0) instanceof MeshPart))throw new IOException("截面测量须准确匹配一个MeshPart，不能用所有部件或含糊名称");MeshPart p=(MeshPart)found.get(0);requireCurrentGeometry(p);Map<String,Object> row=new LinkedHashMap<>(GeometryBounds.measureSection(p,axis,plane,projection));row.put("id",p.getObjectKeyAsString());row.put("name",p.getPresentationName());return ConfigurationEngine.json(row);}
         catch(Exception e){return ConfigurationEngine.json(Map.of("query",query,"read_error",e.toString()));}
     }
-    static int steps(Object raw)throws IOException {if(!(raw instanceof Number))throw new IOException("run_solver缺少或误填必填字段steps：必须在动作顶层添加steps整数（使用当前用户明确授权步数），不能用iterations替代；例如用户授权30步时steps=30");double v=((Number)raw).doubleValue();if(!Double.isFinite(v)||v<1||v>100000||v!=Math.rint(v))throw new IOException("steps必须在1..100000");return (int)v;}
+    static int steps(Object raw)throws IOException {if(!(raw instanceof Number))throw new IOException("run_solver缺少或误填必填字段steps：必须在动作顶层添加steps整数（用户指定的步数或明确请求运行时默认100步），不能用iterations替代；例如用户授权30步时steps=30");double v=((Number)raw).doubleValue();if(!Double.isFinite(v)||v<1||v>100000||v!=Math.rint(v))throw new IOException("steps必须在1..100000");return (int)v;}
     // Match the requested count independently of natural-language quantity/modifier words.
-    // This is an authorization parser only: it never chooses or increases a solver budget.
-    static final java.util.regex.Pattern SOLVER_STEP_COUNT=java.util.regex.Pattern.compile("(?<![0-9.eE+\\-−－负点零〇一二两三四五六七八九十百千万亿兆])([0-9]+|[零〇一二两三四五六七八九十百千万亿兆]+)\\s*(?:(?:个|次)\\s*)?(?:(?:非稳态|稳态|瞬态|求解器?|计算|迭代|(?:steady[ -]?state|unsteady|transient|solver|solution|cfd)[ -]*)\\s*)*(?:步|次?迭代(?:步)?|iterations?\\b|steps?\\b)");
+    // Counts and absolute targets are resolved before considering the bounded trial default.
+    static final java.util.regex.Pattern SOLVER_STEP_COUNT=java.util.regex.Pattern.compile("(?<![0-9.eE+\\-−－负点零〇一二两三四五六七八九十百千万亿兆])([0-9]+|[零〇一二两三四五六七八九十百千万亿兆]+)\\s*(?:(?:个|次|more|additional|extra)\\s*)?(?:(?:非稳态|稳态|瞬态|求解器?|计算|迭代|(?:steady[ -]?state|unsteady|transient|solver|solution|cfd)[ -]*)\\s*)*(?:步|次?迭代(?:步)?|iterations?\\b|steps?\\b)");
     static int explicitSolverCount(String raw){
         if(raw.matches("[0-9]+"))try{int n=Integer.parseInt(raw);return n>=1&&n<=100000?n:-1;}catch(NumberFormatException invalid){return -1;}
         String word=raw.replace('〇','零').replace('两','二');int total=0,section=0,digit=0;
@@ -299,41 +342,167 @@ final class SimulationActions {
         StringBuilder b=new StringBuilder();boolean zero=false;
         for(int unit:new int[]{1000,100,10,1}){int d=n/unit;n%=unit;if(d==0){if(b.length()>0&&n>0)zero=true;continue;}if(zero){b.append('零');zero=false;}if(!(omitInitialOne&&unit==10&&d==1&&b.length()==0))b.append("零一二三四五六七八九".charAt(d));if(unit!=1)b.append(unit==1000?'千':unit==100?'百':'十');}return b.toString();
     }
-    static boolean solveAuthorized(String goal,int count){
-        List<String> directives=CodexAssistant.goalDirectives(goal);String g="";
-        for(int i=directives.size()-1;i>=0;i--){String d=directives.get(i).trim();if(d.matches("(?i)(确认|执行|继续|同意|好的|好|可以|ok|授权(?:执行|设置|配置)?)[。！!]*"))continue;g=d.toLowerCase(Locale.ROOT);break;}
-        if(g.isBlank())return false;
-        java.util.regex.Matcher numbers=SOLVER_STEP_COUNT.matcher(g);int last=-1;while(numbers.find()){last=explicitSolverCount(numbers.group(1));if(last<0)return false;}
-        if(last!=count)return false;
-        boolean permit=false;
-        for(String clause:g.split("[,，;；。！？!?\\n]+")){
-            String c=clause.trim();if(c.isEmpty())continue;
-            boolean deny=c.matches("(?s).*(?:不要|禁止|不允许|暂不|别|不需要|无需|不执行|不运行|不求解|不计算|不迭代|do not|don't|never).*" );
-            boolean solver=c.matches("(?s).*(?:求解|迭代|solve|solver|iterate|cfd).*" );
-            boolean other=c.matches("(?s).*(?:导入|几何|重建|网格|迎角|参数|import|geometry|rebuild|mesh|angle|parameter).*" );
-            boolean directDeny=c.matches("(?s).*(?:不要|禁止|不允许|暂不|别|不需要|无需|不)(?:再|继续|立即|开始|任何|额外|本次|当前|本轮|马上|自动|进行|执行|启动|做|\\s)*(?:运行|求解|计算|迭代|solve|solver|iterate|run).*" )
-                ||c.matches("(?s).*(?:do not|don't|never)\\s*(?:run|solve|execute|iterate).*" );
-            if(directDeny){permit=false;continue;}
-            if(deny)continue;
-            if(c.matches("(?s).*(?:已经|曾经|上次|之前|已运行|已执行|是否|有没有|了吗|多少|already|previous|did you|whether).*"))continue;
-            java.util.regex.Matcher clauseNumbers=SOLVER_STEP_COUNT.matcher(c);boolean n=false;while(clauseNumbers.find()){int parsed=explicitSolverCount(clauseNumbers.group(1));if(parsed<0)return false;if(parsed==count&&c.substring(0,clauseNumbers.start()).matches("(?s).*(?:求解|计算|迭代|运行|执行|继续|改为|算|solve|run|iterate|execute|continue).*"))n=true;}
-            if(n)permit=true;
+    private static final java.util.regex.Pattern SOLVER_RANGE=java.util.regex.Pattern.compile(
+        "(?:从\\s*第?\\s*([0-9]+)\\s*步?\\s*(?:继续|续算|续|算|运行|求解|迭代)?\\s*(?:至|到)\\s*第?\\s*([0-9]+)\\s*步|from\\s+(?:iteration\\s+|step\\s+)?([0-9]+)\\s+(?:to|through)\\s+(?:iteration\\s+|step\\s+)?([0-9]+)\\b)");
+    private static final java.util.regex.Pattern SOLVER_TARGET=java.util.regex.Pattern.compile(
+        "(?:(?:续算|续|求解|计算|迭代|运行|试跑|跑|算)(?:至|到)\\s*第?\\s*([0-9]+)\\s*步|(?:run|solve|continue|advance|iterate)\\s+(?:until|to|through)\\s+(?:iteration|step)\\s+([0-9]+)\\b)");
+    private static String normalizeSolverRange(String request,int current,int count) {
+        var range=SOLVER_RANGE.matcher(request);
+        int start,end;
+        String rest;
+        try {
+            if(range.find()){
+                start=Integer.parseInt(range.group(1)!=null?range.group(1):range.group(3));
+                end=Integer.parseInt(range.group(2)!=null?range.group(2):range.group(4));
+                if(start!=current)return "";
+                rest=request.substring(0,range.start())+" "+request.substring(range.end());
+                if(range.find() || SOLVER_TARGET.matcher(rest).find())return "";
+            }else{
+                var target=SOLVER_TARGET.matcher(request);
+                if(!target.find())return request;
+                end=Integer.parseInt(target.group(1)!=null?target.group(1):target.group(2));
+                rest=request.substring(0,target.start())+" "+request.substring(target.end());
+                if(target.find())return "";
+            }
+        }catch(NumberFormatException invalid){return "";}
+        if((long)end-current!=count || request.matches("(?s).*(?:需要多久|要多久|要多长时间|多少时间|how long|how many|would it).*"))return "";
+        // A second explicit incremental budget must agree with the live range.
+        var others=SOLVER_STEP_COUNT.matcher(rest);
+        while(others.find()){
+            int other=explicitSolverCount(others.group(1));
+            if(other==current && rest.substring(0,others.start()).matches("(?s).*(?:当前|目前|现在|已到|已运行|已完成|已算)(?:迭代|第|为|是|\\s)*"))continue;
+            if(other!=count)return "";
         }
-        return permit;
+        return SOLVER_TARGET.matcher(SOLVER_RANGE.matcher(request).replaceFirst("继续求解"+count+"步")).replaceFirst("求解"+count+"步");
+    }
+    static final int TRIAL_STEPS = 100;
+    // Distinct from every valid explicit budget (1..100000), including an explicit 100.
+    private static final int DEFAULT_BUDGET = 100001;
+
+    // A solver noun alone is common in requests to configure, inspect or export.
+    // Require a run directive, and let a newer, explicitly scoped instruction override a pending run.
+    private static final java.util.regex.Pattern RUN_DIRECTIVE=java.util.regex.Pattern.compile(
+        "(?:开始|启动|进行|执行|继续|运行|帮我做|给我做|再做|做一次|做个|先做|做)(?:一下|一次|一轮|这个|当前|本次|一段|稳态|流动|气动|空气动力学|外流场|cfd|仿真|数值|实际|\\s)*(?:试算|求解(?!器|设置|参数)|迭代(?!数|设置)|仿真(?!的?(?:配置|设置|准备|参数|方案|报告))|计算(?!的?(?:域|网格|设置|参数|报告|参考|方案)))"
+        +"|(?:^|再|然后|直接|现在|请|先|并|后|给我|帮我|你来|麻烦你|需要你)(?:试算|续算|求解(?!器)|迭代|跑一下|试跑)(?:一下|一段|一轮|一次|并|后|到|直到|看看|计算|试算|测试|保存|当前|这个|该|模型|流场|仿真|算例|$)"
+        +"|(?:^|请|帮我|给我)(?:进行)?(?:气动仿真计算|气动计算|cfd计算)(?:一次|并|后|$)"
+        +"|\\b(?:run|start|perform|execute|continue|do)\\s+(?:(?:a|an|the|this|current|short|test|trial|steady|aerodynamic|flow|cfd)\\s+)*(?:cfd|simulation|solver|solve|iterations?|calculation|trial run)\\b|\\b(?:solve|iterate)(?:\\s+(?:now|and|this|the|for)|$)");
+    private static final java.util.regex.Pattern NO_SOLVE=java.util.regex.Pattern.compile(
+        "(?:不要|不需要|不允许|不用|无需|禁止|严禁|别|不准|暂不|不)(?:再|额外|自动|继续|直接|实际|先|执行|启动|做|跑|运行|进行|流动|气动|cfd|仿真|\\s)*(?:求解|迭代|试算|仿真计算|计算(?!参考|报告|面积|新报告)|运行|跑cfd|cfd)"
+        +"|(?:不要|先别|暂不|别|不)(?:再|继续)?(?:追加|加算|续算|试跑|跑)(?=了|求解|计算|仿真|\\s*[0-9零〇一二两三四五六七八九十百千万]|$)|(?:do not|don't|must not|never|without)\\s+(?:(?:run|running|start|starting|execute)\\s+)?(?:(?:the|a|any|flow|cfd)\\s+)*(?:solver|solve|solving|iterations?|iterating|simulation|run|advance|add|append|continue|cfd)\\b");
+    private static boolean solverConsultation(String clause){
+        return clause.strip().matches("(?s).*(?:吗|么|了没|了没有|呢)$") || clause.matches("(?s).*(?:为什么|为何|如何|怎么|多久|是否|能否|可否|可以.{0,12}吗|了吗|了没|多少|假如|如果|假设|待确认|询问|建议|推荐|教程|是否需要|how (?:long|many|do|can|to)|what if|whether|should i|could i|can (?:it|we|i) |already|previously|did you).*")
+            ||clause.matches("(?s).*(?:已经|刚才|上次|曾经|已完成|已经运行|已运行|已算).{0,12}(?:求解|迭代|计算|试算|步).*")
+            ||clause.matches("(?s).*(?:为|用于|以便|为了|准备|满足|供|ready (?:to|for)|prepare.{0,15}for).{0,8}(?:开始|启动|进行|运行)?(?:求解|迭代|cfd|气动计算|solve|run).*")
+            ||clause.matches("(?s).*(?:设置|配置|修改|设为|调整|读取|查询|查看|检查|解释|说明|打印|导出|set|configure|inspect|show|export).{0,25}(?:停止条件|最大步数|求解器设置|迭代步数|maximum.{0,8}steps|iteration limit).*");
+    }
+
+    // Detect quantity-like input independently of extracting a valid integer. Never
+    // substitute a larger default for a malformed number, a range or an example.
+    private static final java.util.regex.Pattern BUDGET_HINT=java.util.regex.Pattern.compile(
+        "(?:[0-9０-９零〇一二两三四五六七八九十百千万亿兆数几半]+|\\b(?:one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand))\\s*(?:(?:个|次|more|additional|extra)\\s*)?(?:步|次?迭代|iterations?\\b|steps?\\b)");
+    private static boolean unclearBudget(String clause){
+        if(!BUDGET_HINT.matcher(clause).find())return false;
+        return clause.matches("(?is).*(?:步|iterations?|steps?)\\s*(?:或|还是|or\\b|to\\b).*")
+            ||clause.matches("(?is).*(?:比如|举例|例如|假如|假设|如果|示例|for example|e\\.g\\.|such as|what if|\\bif\\b).*")
+            ||clause.matches("(?is).*(?:[0-9零〇一二两三四五六七八九十百千万]+\\s*(?:步|iterations?|steps?)?\\s*(?:至|到|或|~|～|–|-|or|to)\\s*[0-9零〇一二两三四五六七八九十百千万]+)\\s*(?:步|次迭代|steps?|iterations?).*");
+    }
+
+    /** Positive additional iterations, zero for an absent, deferred or ambiguous run. */
+    static int requestedSolverSteps(String goal,int current){
+        int budget=solverBudget(goal,current);
+        return budget==DEFAULT_BUDGET?TRIAL_STEPS:budget;
+    }
+    static boolean defaultTrialRequested(String goal,int current){return solverBudget(goal,current)==DEFAULT_BUDGET;}
+    private static int solverBudget(String goal,int current){
+        if(goal==null||goal.isBlank())return 0;
+        List<String> directives=CodexAssistant.goalDirectives(goal);
+        int pending=0;
+        for(String directive:directives){
+            String g=directive.strip().toLowerCase(Locale.ROOT);
+            if(g.isBlank())continue;
+            // Convert step-label notation into the same quantity parser. Leave signs
+            // and decimals intact so negative and fractional limits still fail.
+            g=g.replaceAll("(?iu)(?:迭代步数|求解步数|计算步数|steps|iterations)\\s*(?:为|是|=|:|：)\\s*([+−负-]?[0-9零〇一二两三四五六七八九十百千万.]+)(?![0-9.])\\s*(?:步)?"," $1步");
+            if(g.matches("(?is).*(?:如果|假设|假如|若(?:是|要|能|果)?|举例|例如|比如|what if|for example|\\bif\\b)[^。！？!?]*[,，][^。！？!?]*(?:追加|求解|试算|迭代|步|solver|steps|iterations).*")){pending=0;continue;}
+            if(NO_SOLVE.matcher(g).find() || g.matches("(?s).*(?:只|仅)(?:做|改|调整|修改|执行|配置|检查|生成|重新划分|划分|划|重划)?(?:一下)?(?:网格|参数|配置|检查|几何|报告)(?!.*(?:再|然后|并)(?:求解|试算|迭代)).*")){
+                pending=0;continue;
+            }
+            var range=SOLVER_RANGE.matcher(g);var target=SOLVER_TARGET.matcher(g);
+            boolean hasRange=range.find(),hasTarget=target.find();
+            if(hasRange||hasTarget){
+                try{
+                    int end=Integer.parseInt(hasRange?(range.group(2)!=null?range.group(2):range.group(4)):(target.group(1)!=null?target.group(1):target.group(2)));
+                    int delta=end-current;
+                    if(delta<=0||delta>100000){pending=0;continue;}
+                    g=normalizeSolverRange(g,current,delta);
+                    if(g.isEmpty() || NO_SOLVE.matcher(g).find()){pending=0;continue;}
+                }catch(NumberFormatException bad){pending=0;continue;}
+            }
+            boolean run=false,invalidBudget=false,consultation=false;
+            int requested=0;
+            for(String clause:g.split("[,，;；。！？!?\\n]+")){
+                String c=clause.trim();
+                if(c.isEmpty())continue;
+                if(unclearBudget(c)){invalidBudget=true;continue;}
+                if(c.matches("(?s).*(?:网格优化|网格平滑|参数优化|计算参考面积|计算阻力系数|网格迭代|mesh optimization|mesh smoothing).*") && !c.matches("(?s).*(?:再|后|并|then)(?:开始|执行|运行)?(?:试算|迭代|求解|solve).*"))continue;
+                if(c.matches("(?s).*(?:不要|禁止|不允许|不用|不准|暂不|别|不必|无需).{0,6}(?:执行|迭代|求解|计算|运行|试算|跑).*")){continue;}
+                if(solverConsultation(c)){
+                    if(BUDGET_HINT.matcher(c).find())invalidBudget=true;
+                    consultation=true;continue;
+                }
+                var quantities=SOLVER_STEP_COUNT.matcher(c);
+                boolean positive=RUN_DIRECTIVE.matcher(c).find();
+                boolean countFound=false;
+                while(quantities.find()){
+                    countFound=true;
+                    String prefix=c.substring(0,quantities.start());
+                    if(prefix.matches("(?s).*(?:当前|目前|现在|已到|已运行|已完成|已算)(?:迭代|第|为|是|\\s)*"))continue;
+                    int n=explicitSolverCount(quantities.group(1));
+                    // Numeric constraints can follow a run in a later clause.
+                    if(n<1 || (requested>0 && requested!=n))invalidBudget=true;
+                    else requested=n;
+                    if(prefix.matches("(?s).*(?:求解|计算|迭代|运行|执行|继续|追加|加算|算|跑|solve|run|iterate|execute|continue|advance|append).*")
+                        || (c.substring(quantities.end()).stripLeading().startsWith("迭代") && prefix.matches("^(?:请|先|帮我|给我).*(?:补|推进|尝试|做|来|走)\\s*"))
+                        ||(pending>0 && prefix.matches("(?s).*(?:改为|改成|只|最多|先).*")))positive=true;
+                }
+                if(c.matches("(?s).*[0-9]+\\s*(?:至|到|或|~|–|-)\\s*[0-9]+\\s*(?:步|次迭代|steps?|iterations?).*")
+                    ||c.matches("(?s).*(?:[-−－负]|[0-9][.点]|[0-9][eE][+-]?)[0-9零〇一二两三四五六七八九十百千万]+\\s*(?:步|次迭代|steps?|iterations?).*")
+                    ||c.matches("(?s).*(?:[0-9]+\\s*(?:分钟|秒钟?|小时|minutes?|seconds?|hours?)).*"))invalidBudget=true;
+                if(!countFound && BUDGET_HINT.matcher(c).find())invalidBudget=true;
+                if(positive)run=true;
+            }
+            if(invalidBudget){pending=0;continue;}
+            if(run)pending=requested>0?requested:DEFAULT_BUDGET;
+            else if(requested>0 && pending>0 && g.matches("(?s)^(?:请|改为|改成|先|最多|只|就|那就|步数为|步数)?\\s*[0-9零〇一二两三四五六七八九十百千万]+\\s*(?:步|次迭代)[。！!]*$"))pending=requested;
+            else if(consultation)pending=0;
+        }
+        return pending;
+    }
+    static boolean solveAuthorized(String goal,int count){return solveAuthorized(goal,count,0);}
+    static boolean solveAuthorized(String goal,int count,int current){
+        return count>0 && requestedSolverSteps(goal,current)==count;
     }
     void validate(Map<?,?> a,String goal)throws Exception {
-        goal=CodexAssistant.completionScope(goal);
+        if(!"run_solver".equals(a.get("type")))goal=CodexAssistant.completionScope(goal);
         ClientServerObject o=target(a);String expected=String.valueOf(a.get("expected_state"));if(!currentState(String.valueOf(a.get("id")),expected))throw new IOException("对象状态已变化或状态令牌属于其他对象："+stateMismatch(String.valueOf(a.get("id")),a.get("expected_state")));
         String t=a.get("type").toString();
         if(NativeGeometryRepair.supports(t)){if(t.equals("import_cad_model")&&!goal.contains(String.valueOf(a.get("path"))))throw new IOException("仅允许导入当前用户明确提供的CAD文件路径");NativeGeometryRepair.validate(sim,a,o);return;}
         if(CadPartCreation.supports(t)){CadPartCreation.validate(a,o);return;}
         if(PhysicsProfiles.supports(t)){PhysicsProfiles.requireRequestedFamily(a,goal,o);if(Boolean.TRUE.equals(a.get("replace_conflicting_models"))&&!TurbulenceIntent.replacementAuthorized(goal))throw new IOException("替换已有互斥模型需要当前请求明确选择目标模型");PhysicsProfiles.validate(a,o);return;}
         if(FlowConditions.supports(t)){FlowConditions.validate(a,o);return;}
-        if(ExternalAeroWorkflow.supports(t)){if(Boolean.TRUE.equals(a.get("execute_mesh"))&&EngineeringIntent.meshForbidden(goal))throw new IOException("当前请求明确禁止执行网格，完整配置授权不覆盖此限制");if(Boolean.TRUE.equals(a.get("execute_mesh"))&&!WorkflowOperations.meshRequested(goal)&&!EngineeringIntent.fullPreparationRequested(CodexAssistant.completionScope(goal)))throw new IOException("完整流程执行网格需要划网格或完整求解准备授权");if(Boolean.TRUE.equals(a.get("replace_existing_mesh_controls"))&&!EngineeringIntent.fullPreparationRequested(CodexAssistant.completionScope(goal)))throw new IOException("重配已有局部控制需要完整重配的当前授权");ExternalAeroWorkflow.validate(sim,a,o,goal);return;}
+        if(ExternalAeroWorkflow.supports(t)){if(Boolean.TRUE.equals(a.get("execute_mesh"))&&EngineeringIntent.meshForbidden(goal))throw new IOException("当前请求明确禁止执行网格，完整配置授权不覆盖此限制");if(Boolean.TRUE.equals(a.get("execute_mesh"))&&!WorkflowOperations.meshRequested(goal)&&!EngineeringIntent.aeroCalculationRequested(goal)&&!EngineeringIntent.fullPreparationRequested(CodexAssistant.completionScope(goal)))throw new IOException("完整流程执行网格需要划网格或完整求解准备授权");if(Boolean.TRUE.equals(a.get("replace_existing_mesh_controls"))&&!EngineeringIntent.fullPreparationRequested(CodexAssistant.completionScope(goal)))throw new IOException("重配已有局部控制需要完整重配的当前授权");ExternalAeroWorkflow.validate(sim,a,o,goal);return;}
         if(MeshingProfiles.supports(t)){MeshingProfiles.validate(a,o);return;}
         if(Set.of("create_boundary","create_mesh_control","limit_prisms_to_surfaces").contains(t))requireCurrentSelections(a,"selection_ids");
         if(AerodynamicReports.supports(t)){aerodynamic.validate(a,o,goal);return;}
+        if (SurfaceFieldExport.ACTION.equals(t)) {
+            if (!(o instanceof Boundary boundary) || !SurfaceFieldExport.requested(goal))
+                throw new IOException("导出需要当前请求指定输出数据并选择实际边界。");
+            SurfaceFieldExport.validate(sim,boundary,a);
+            return;
+        }
         if(CommonActions060.supports(t)){common.validate(a,o,goal);return;}
+        if(t.equals("create_flow_interface") && !currentState(String.valueOf(a.get("other_boundary_id")),a.get("other_expected_state")))
+            throw new IOException("请重读另一侧边界的 expected_state");
         if(ExtendedActions.TYPES.contains(t)){extended.validate(a,o,goal);return;}
         if(Set.of("create_block","import_cad","create_volume_mesh","create_subtract","create_regions","run_solver").contains(t)&&o!=sim)throw new IOException("需要当前simulation_actions目标");
         if(t.equals("configure_prism_layers")){if(!(o instanceof AutoMeshOperation)||!((AutoMeshOperation)o).hasPrismMesher())throw new IOException("先启用目标操作的Prism Layer Mesher");prismTotal(a.get("layers"),a.get("first_layer_m"),a.get("growth_ratio"));}
@@ -354,7 +523,18 @@ final class SimulationActions {
         if(t.equals("split_surfaces")){if(!(o instanceof MeshPart))throw new IOException("需要MeshPart");Object v=a.get("angle_deg");if(!(v instanceof Number)||!Double.isFinite(((Number)v).doubleValue())||((Number)v).doubleValue()<=0||((Number)v).doubleValue()>=180)throw new IOException("角度须在0到180之间");if(a.containsKey("selection_ids"))for(ClientServerObject f:selected(a,"selection_ids"))if(!(f instanceof PartSurface)||!((MeshPart)o).getPartSurfaces().contains(f))throw new IOException("只能拆分目标部件的当前表面");}
         if(t.equals("update_block")){if(!(o instanceof SimpleBlockPart))throw new IOException("需要已有块部件");SimpleBlockPart b=(SimpleBlockPart)o;if(!b.getCoordinateSystem().equals(sim.getCoordinateSystemManager().getLabCoordinateSystem()))throw new IOException("只支持Lab坐标块");double[] lo=vector(a.get("min_m")),hi=vector(a.get("max_m"));for(int i=0;i<3;i++)if(lo[i]>=hi[i])throw new IOException("每轴min须小于max");}
         if(t.equals("create_block")){name(a);double[] lo=vector(a.get("min_m")),hi=vector(a.get("max_m"));for(int i=0;i<3;i++)if(lo[i]>=hi[i])throw new IOException("包围盒每轴min必须小于max");for(GeometryPart p:sim.get(SimulationPartManager.class).getParts())if(p.getPresentationName().equals(a.get("name")))throw new IOException("同名几何部件已存在");}
-        if(t.equals("import_cad")){Path p=Path.of(String.valueOf(a.get("path")));String lower=p.toString().toLowerCase(Locale.ROOT);if(!p.isAbsolute()||!Files.isRegularFile(p)||!Files.isReadable(p)||!(lower.endsWith(".step")||lower.endsWith(".stp")||lower.endsWith(".iges")||lower.endsWith(".igs")))throw new IOException("需要可读取的绝对STEP/IGES路径");if(!goal.contains(p.toString()))throw new IOException("导入路径必须由当前用户请求明确提供");}
+        if(t.equals("import_cad")){
+            Path path=Path.of(String.valueOf(a.get("path")));
+            String lower=path.toString().toLowerCase(Locale.ROOT);
+            boolean stl=lower.endsWith(".stl");
+            if(!path.isAbsolute() || !Files.isRegularFile(path) || !Files.isReadable(path)
+                || !(stl || lower.matches(".*\\.(step|stp|iges|igs)$")))throw new IOException("需要可读取的绝对 STEP、IGES 或 STL 路径");
+            if(!goal.contains(path.toString()))throw new IOException("导入路径必须由当前用户请求明确提供");
+            if(stl && !Set.of("m","cm","mm","in","ft").contains(String.valueOf(a.get("length_unit"))))
+                throw new IOException("STL 不含单位，需要明确 length_unit=m/cm/mm/in/ft");
+        }
+        if(t.equals("create_volume_mesh") && a.containsKey("part_by_part") && !(a.get("part_by_part") instanceof Boolean))
+            throw new IOException("part_by_part 需要布尔值");
         if(t.equals("create_volume_mesh")||t.equals("create_subtract")){
             name(a);for(ClientServerObject p:selected(a,"part_ids"))if(!(p instanceof GeometryPart))throw new IOException("part_ids只允许GeometryPart");
             if(t.equals("create_volume_mesh")){if(a.containsKey("reference_length_m")&&(!(a.get("reference_length_m") instanceof Number)||!Double.isFinite(((Number)a.get("reference_length_m")).doubleValue())||((Number)a.get("reference_length_m")).doubleValue()<=0))throw new IOException("reference_length_m须为正数");if(a.containsKey("use_recommended_defaults")&&!(a.get("use_recommended_defaults") instanceof Boolean))throw new IOException("use_recommended_defaults须布尔值");if(!Set.of("polyhedral","trimmed").contains(a.get("mesh_type"))||!(a.get("prism") instanceof Boolean))throw new IOException("需明确网格类型和prism开关");Object raw=a.get("base_size_m");if(!(raw instanceof Number)||!Double.isFinite(((Number)raw).doubleValue())||((Number)raw).doubleValue()<=0)throw new IOException("base_size_m必须为正数，单位m");}
@@ -366,7 +546,7 @@ final class SimulationActions {
             for(String key:List.of("reference_length_m","chord_tolerance_m","surface_tolerance_m","angle_deg"))if(a.containsKey(key)&&(!(a.get(key) instanceof Number)||!Double.isFinite(((Number)a.get(key)).doubleValue())||((Number)a.get(key)).doubleValue()<=0))throw new IOException(key+"必须正数");
             if(a.containsKey("angle_deg")&&((Number)a.get("angle_deg")).doubleValue()>=180)throw new IOException("CAD离散角度必须小于180");
         }
-        if(t.equals("create_regions")){if(!sim.getRegionManager().getRegions().isEmpty())throw new IOException("已有区域不能自动重建");for(ClientServerObject p:selected(a,"part_ids"))if(!(p instanceof GeometryPart))throw new IOException("必须选择GeometryPart");}
+        if(t.equals("create_regions")){if(a.containsKey("one_region_per_part")&&!(a.get("one_region_per_part") instanceof Boolean))throw new IOException("one_region_per_part须为布尔值");if(!sim.getRegionManager().getRegions().isEmpty())throw new IOException("已有区域不能自动重建");for(ClientServerObject p:selected(a,"part_ids"))if(!(p instanceof GeometryPart))throw new IOException("必须选择GeometryPart");}
         if(t.equals("execute_boolean")){if(!(o instanceof SubtractPartsOperation)||((MeshOperation)o).hasEmptyInput()||!((MeshOperation)o).isExecuteEnabled(false))throw new IOException("减运算不可执行");}
         if(t.equals("set_part_selection")){
             List<ClientServerObject> selection=selected(a,"selection_ids");
@@ -375,10 +555,19 @@ final class SimulationActions {
             else throw new IOException("目标不支持部件选择修改");
         }
         if(t.equals("run_solver")){
-            if(solverUsed)throw new IOException("本次请求已执行求解，不自动追加步数");int n=steps(a.get("steps"));if(!solveAuthorized(goal,n))throw new IOException("用户须明确要求运行且指定相同步数");if(sim.getRegionManager().getRegions().isEmpty())throw new IOException("没有可求解区域");
+            SolverDiagnostics.requestedReports(sim,a,goal);
+            if(solverUsed)throw new IOException("本次请求已执行求解，不自动追加步数");int n=steps(a.get("steps"));if(!solveAuthorized(goal,n,sim.getSimulationIterator().getCurrentIteration()))throw new IOException("求解步数与当前请求不符：明确要求求解且未给步数时试算100步；给定数量或目标时按原值执行。");if(sim.getRegionManager().getRegions().isEmpty())throw new IOException("没有可求解区域");
+            if(defaultTrialRequested(goal,sim.getSimulationIterator().getCurrentIteration())){
+                for(Region region:sim.getRegionManager().getRegions()){
+                    PhysicsContinuum physics=region.getPhysicsContinuum();
+                    if(physics==null)throw new IOException("区域“"+region.getPresentationName()+"”尚未关联物理连续体，无法开始试算。");
+                    if(!physics.getEnabledModels().containsKey(SteadyModel.class.getName()))
+                        throw new IOException("区域“"+region.getPresentationName()+"”未启用稳态模型。瞬态试算需指定物理时间步数，或说明只调整每步内迭代次数。");
+                }
+            }
             Map<String,Object> flowCheck=CaseReadiness.inspect(sim,goal);if(!Boolean.TRUE.equals(flowCheck.get("flow_solver_basics_ready"))&&goal.matches("(?is).*(气动|流动|空气|马赫|mach|SA|flow).*"))throw new IOException("尚不具备流动求解基本条件："+flowCheck.get("flow_solver_incomplete_reasons"));
             for(Continuum c:sim.getContinuumManager().getObjects())if(c instanceof PhysicsContinuum&&!c.getRequiredModels().isEmpty())throw new IOException("物理模型尚不完整");
-            for(MeshOperation op:sim.get(MeshOperationManager.class).getObjects())if(op instanceof AutoMeshOperation&&op.isDirty())throw new IOException("网格尚未更新，先完成网格划分");
+            for(MeshOperation op:sim.get(MeshOperationManager.class).getObjects())if(op instanceof AutoMeshOperation&&op.isDirty())throw new IOException("网格操作“"+op.getPresentationName()+"”仍待更新。当前迭代为 "+sim.getSimulationIterator().getCurrentIteration()+" 步，需重新划分后才能按当前设置求解。");
             Set<String> flowRegions=FlowMeshGate.flowRegionIds(flowCheck);for(Region region:sim.getRegionManager().getRegions())if(flowRegions.contains(region.getObjectKeyAsString()))for(GeometryPart part:region.getPartGroup().getObjects())requireCurrentGeometry(part);
             solverMeshCheck=FlowMeshGate.validate(sim,flowCheck);
         }
@@ -391,12 +580,28 @@ final class SimulationActions {
         return Boolean.TRUE.equals(value);
     }
     String preview(Map<?,?> a){return "当前SIM "+sim.getPresentationName()+"："+a.get("type")+"\n"+ConfigurationEngine.json(a);}
+    private void runMeshOperation(MeshOperation op) throws IOException {
+            if(stopped)throw new IOException("已停止网格生成");
+            running=op;
+            try{
+                progress.get().accept("正在执行 "+op.getPresentationName());
+                op.execute();
+                sim.getServer().getClientNotifyHandler().processCommandQueue(true);
+                if(stopped || op.isDirty())throw new IOException("网格操作已停止或仍需更新："+op.getPresentationName());
+            }finally{running=null;}
+    }
     @SuppressWarnings("unchecked")
     Map<String,Object> execute(Map<?,?> a)throws Exception {
         if(stopped)throw new IOException("已取消");String t=a.get("type").toString();ClientServerObject o=target(a);Map<String,Object> out=new LinkedHashMap<>();
-        if(NativeGeometryRepair.supports(t))return NativeGeometryRepair.execute(sim,a,o);if(CadPartCreation.supports(t))return CadPartCreation.execute(sim,a,o);if(PhysicsProfiles.supports(t))return PhysicsProfiles.execute(sim,a,o);if(FlowConditions.supports(t))return FlowConditions.execute(sim,a,o);if(ExternalAeroWorkflow.supports(t))return ExternalAeroWorkflow.execute(sim,a,o);if(MeshingProfiles.supports(t))return MeshingProfiles.execute(sim,a,o);
+        if(NativeGeometryRepair.supports(t))return NativeGeometryRepair.execute(sim,a,o);if(CadPartCreation.supports(t))return CadPartCreation.execute(sim,a,o);if(PhysicsProfiles.supports(t))return PhysicsProfiles.execute(sim,a,o);if(FlowConditions.supports(t))return FlowConditions.execute(sim,a,o);if(ExternalAeroWorkflow.supports(t))return ExternalAeroWorkflow.execute(sim,a,o,progress.get());if(MeshingProfiles.supports(t))return MeshingProfiles.execute(sim,a,o);
         if(AerodynamicReports.supports(t))return aerodynamic.execute(a,o);
         if(CommonActions060.supports(t))return common.execute(a,o);
+        if(t.equals(RotorRotation.ACTION))return new RotorRotation(sim,(Region)o,a).apply(this::runMeshOperation);
+        if(t.equals(RotorAssembly.GROUP))return new RotorGroup(sim,(Region)o,a).apply(this::runMeshOperation);
+        if(t.equals(RotorAssembly.MESH))return new RotorAssembly(sim,(Region)o).mesh(this::runMeshOperation);
+        if(t.equals(PlanarStlCap.ACTION))return new PlanarStlCap(sim,(MeshPart)o,a).create();
+        if(t.equals(SurfaceWrapping.RUN))return new SurfaceWrapping.Pending(sim,(star.surfacewrapper.SurfaceWrapperAutoMeshOperation)o,a).run(this::runMeshOperation);
+        if(t.equals(SurfaceWrapping.ACTION))return new SurfaceWrapping(sim,(MeshPart)o,a).create(this::runMeshOperation);
         if(ExtendedActions.TYPES.contains(t))return extended.execute(a,o);
         if(t.equals("configure_prism_layers")){
             AutoMeshOperation op=(AutoMeshOperation)o;double total=prismTotal(a.get("layers"),a.get("first_layer_m"),a.get("growth_ratio"));int n=((Number)a.get("layers")).intValue();double h=((Number)a.get("first_layer_m")).doubleValue();
@@ -441,12 +646,29 @@ final class SimulationActions {
             for(int k=0;k<3;k++)if(Math.abs(block.getCorner1().getSIValue().get(k)-lo[k])>1e-10||Math.abs(block.getCorner2().getSIValue().get(k)-hi[k])>1e-10)throw new IOException("外域角点读回不一致");
             out.put("created",describe(block));out.put("min_m",List.of(lo[0],lo[1],lo[2]));out.put("max_m",List.of(hi[0],hi[1],hi[2]));out.put("validation","长方体几何已创建并读回；尚未布尔减去机翼、分配边界或划分网格");
         }else if(t.equals("import_cad")){
-            Set<String> before=new HashSet<>(ids(sim.get(SimulationPartManager.class).getParts()));sim.get(PartImportManager.class).importCadPart(a.get("path").toString(),"SharpEdges",30.0,5);
-            List<String> added=ids(sim.get(SimulationPartManager.class).getParts());added.removeAll(before);if(added.isEmpty())throw new IOException("未读回新增部件");out.put("added_part_ids",added);out.put("validation","导入部件已读回；未替换布尔/网格输入及边界，未验证形状精度");
+            Set<String> before=new HashSet<>(ids(sim.get(SimulationPartManager.class).getParts()));
+            String path=a.get("path").toString();
+            if(path.toLowerCase(Locale.ROOT).endsWith(".stl")){
+                sim.loadMeshing();
+                Units units=(Units)sim.getUnitsManager().getObject(a.get("length_unit").toString());
+                if(units==null)throw new IOException("当前 STAR 中缺少所需长度单位");
+                sim.get(PartImportManager.class).importStlPart(path,"OneSurface",units,true,1e-8,false,false);
+                out.put("length_unit",units.getPresentationName());out.put("merge_vertices",true);
+            }else sim.get(PartImportManager.class).importCadPart(path,"SharpEdges",30.0,5);
+            List<String> added=ids(sim.get(SimulationPartManager.class).getParts());added.removeAll(before);if(added.isEmpty())throw new IOException("未读回新增部件");for(GeometryPart part:sim.get(SimulationPartManager.class).getParts())if(added.contains(part.getObjectKeyAsString())){
+                NeoProperty data=part.getMetaData().getDataTable();
+                data.put("GoStarImportedCadPath",a.get("path").toString());
+                part.getMetaData().setDataTable(data);
+            }
+            out.put("source_path",a.get("path"));out.put("added_part_ids",added);out.put("validation","导入部件已读回；未替换布尔/网格输入及边界，未验证形状精度");
         }else if(t.equals("create_volume_mesh")){
             List<GeometryPart> parts=new ArrayList<>();for(ClientServerObject p:selected(a,"part_ids"))parts.add((GeometryPart)p);
             List<String> meshers=new ArrayList<>(List.of("star.resurfacer.ResurfacerAutoMesher",a.get("mesh_type").equals("polyhedral")?"star.dualmesher.DualAutoMesher":"star.trimmer.TrimmerAutoMesher"));if(Boolean.TRUE.equals(a.get("prism")))meshers.add("star.prismmesher.PrismAutoMesher");
             AutoMeshOperation op=sim.get(MeshOperationManager.class).createAutoMeshOperation(meshers,parts);op.setPresentationName(a.get("name").toString());op.getDefaultValues().get(BaseSize.class).setValueAndUnits(((Number)a.get("base_size_m")).doubleValue(),(Units)sim.getUnitsManager().getObject("m"));
+            boolean byPart=a.containsKey("part_by_part")?Boolean.TRUE.equals(a.get("part_by_part")):coupledFluidVolumes(parts);
+            op.setMeshPartByPart(byPart);
+            if(op.getMeshPartByPart()!=byPart)throw new IOException("逐部件网格模式读回不一致");
+            out.put("part_by_part",byPart);
             if(a.containsKey("reference_length_m")&&!Boolean.FALSE.equals(a.get("use_recommended_defaults"))){
                 double L=((Number)a.get("reference_length_m")).doubleValue();Map<String,Object> profile=new LinkedHashMap<>();profile.put("type","configure_mesh_defaults");profile.put("farfield_target_m",L);profile.put("global_min_m",L/1000);profile.put("maximum_cell_m",2*L);profile.put("surface_growth",1.15);profile.put("curvature_points",30);
                 if(a.get("mesh_type").equals("polyhedral"))profile.put("volume_growth",1.10);
@@ -457,7 +679,7 @@ final class SimulationActions {
             List<GeometryPart> parts=new ArrayList<>();for(ClientServerObject p:selected(a,"part_ids"))parts.add((GeometryPart)p);
             SubtractPartsOperation op=(SubtractPartsOperation)sim.get(MeshOperationManager.class).createSubtractPartsOperation(parts);op.setPresentationName(a.get("name").toString());op.setTargetPart((MeshPart)objects.get(a.get("target_id")));out.putAll(MeshingProfiles.configureNewBoolean(sim,op,parts,a));out.put("created",describe(op));out.put("target_id",op.getTargetPart().getObjectKeyAsString());
         }else if(t.equals("create_regions")){
-            List<GeometryPart> parts=new ArrayList<>();for(ClientServerObject p:selected(a,"part_ids"))parts.add((GeometryPart)p);sim.getRegionManager().newRegionsFromParts(parts,"OneRegion",null,"OneBoundaryPerPartSurface",null,RegionManager.CreateInterfaceMode.BOUNDARY);out.put("regions",ids(sim.getRegionManager().getRegions()));if(sim.getRegionManager().getRegions().isEmpty())throw new IOException("未创建区域");out.put("validation","区域和边界已创建；尚需绑定物理连续体及边界条件");
+            List<GeometryPart> parts=new ArrayList<>();for(ClientServerObject p:selected(a,"part_ids"))parts.add((GeometryPart)p);sim.getRegionManager().newRegionsFromParts(parts,Boolean.TRUE.equals(a.get("one_region_per_part"))?"OneRegionPerPart":"OneRegion",null,"OneBoundaryPerPartSurface",null,RegionManager.CreateInterfaceMode.BOUNDARY);out.put("regions",ids(sim.getRegionManager().getRegions()));if(Boolean.TRUE.equals(a.get("one_region_per_part")) && sim.getRegionManager().getRegions().size()!=parts.size())throw new IOException("独立区域数量与所选部件数量不符");if(sim.getRegionManager().getRegions().isEmpty())throw new IOException("未创建区域");out.put("validation","区域和边界已创建；尚需绑定物理连续体及边界条件");
         }else if(t.equals("execute_boolean")){
             MeshOperation op=(MeshOperation)o;if(!op.isDirty()){out.put("skipped",true);out.put("validation","已有当前布尔输出，跳过重复执行；未改变几何和网格。");return out;}running=op;try{op.execute();sim.getServer().getClientNotifyHandler().processCommandQueue(true);if(stopped||op.isDirty())throw new IOException("减运算停止或仍未更新");out.put("output_ids",ids(op.getOutputPartObjects()));out.put("validation","布尔输出已更新，需重读并检查网格输入与边界归属");}finally{running=null;}
         }else if(t.equals("set_part_selection")){
@@ -467,11 +689,18 @@ final class SimulationActions {
             if(!ids(actual).equals(ids(selection)))throw new IOException("选择集合读回不一致");out.put("selection_ids",ids(actual));out.put("validation","仅重绑指定集合；其他引用须逐项检查，已有解场未清除");
         }else if(t.equals("run_solver")){
             solverUsed=true;int n=steps(a.get("steps"));int initial=sim.getSimulationIterator().getCurrentIteration();int consumed=0;solving=true;
-            try{while(consumed<n&&!stopped){int chunk=Math.min(25,n-consumed);int before=sim.getSimulationIterator().getCurrentIteration();sim.getSimulationIterator().step(chunk);int after=sim.getSimulationIterator().getCurrentIteration();if(after<=before)break;consumed+=after-before;if(after-before<chunk)break;}}finally{solving=false;}
+            var notify=progress.get();notify.accept("STAR 正在求解，已完成 0/"+n+" 步，起始迭代 "+initial);
+            try{while(consumed<n&&!stopped){int chunk=Math.min(25,n-consumed);int before=sim.getSimulationIterator().getCurrentIteration();sim.getSimulationIterator().step(chunk);int after=sim.getSimulationIterator().getCurrentIteration();if(after<=before)break;consumed+=after-before;notify.accept("STAR 正在求解，已完成 "+consumed+"/"+n+" 步，当前迭代 "+after);if(after-before<chunk)break;}}finally{solving=false;}
+            if(consumed>0){
+                Map<String,Object> diagnostics=SolverDiagnostics.inspect(sim);
+                out.put("numerical_diagnostics",diagnostics);
+                out.put("notices",diagnostics.get("notices"));
+            }
             out.put("mesh_consistency_check",solverMeshCheck);out.put("iteration_before",initial);out.put("iteration_after",sim.getSimulationIterator().getCurrentIteration());out.put("requested_steps",n);out.put("stop_requested",stopped);out.put("validation","已读回实际迭代数；不代表收敛或物理解正确，未自动调整迎角");if(stopped)throw new IOException("求解已请求停止，已执行部分步数；可从当前状态保存恢复");
         }
         return out;
     }
-    void reset(){stopped=false;solverUsed=false;solverMeshCheck=Map.of();}
+    boolean solverConsumed(){return solverUsed;}
+    void reset(boolean carryConsumedRun){stopped=false;solverUsed=carryConsumedRun;solverMeshCheck=Map.of();}
     boolean abort(){stopped=true;if(ExternalAeroWorkflow.abort(sim))return true;if(solving){sim.getSimulationIterator().stop();return true;}if(running!=null){running.abortMeshGeneration();return true;}return false;}
 }

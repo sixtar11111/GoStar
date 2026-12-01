@@ -1,7 +1,11 @@
 package local.starccm.assistant;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -17,6 +21,7 @@ import star.common.Region;
 import star.common.Simulation;
 import star.common.SymmetryBoundary;
 import star.common.WallBoundary;
+import star.common.XyzInternalTable;
 import star.meshing.AutoMeshOperation;
 import star.meshing.MeshOperation;
 import star.meshing.MeshOperationManager;
@@ -75,6 +80,11 @@ public final class MeshQualitySnapshot {
                 if(!available(range))warnings.add("未取得有效网格指标“"+fieldName+"”范围；没有用零值代替。");
             }
             out.put("quality_ranges",quality);
+            Map<?,?> skew = (Map<?,?>) quality.get("SkewnessAngle");
+            if (available(skew)) {
+                try { out.put("skew_cells",SkewCells.inspect(sim,mesh,regions,value(skew,"max"))); }
+                catch(IOException | RuntimeException failure) { errors.add("高偏斜单元定位失败："+failure.getMessage()); }
+            }
             Map<?,?> volume=(Map<?,?>)quality.get("Volume");
             if(available(volume)&&value(volume,"min")<=0) {
                 String problem="现有网格最小体积非正："+value(volume,"min")+" m^3";
@@ -87,19 +97,39 @@ public final class MeshQualitySnapshot {
             out.put("screening_policy","CellQuality<0.001, FaceValidity<0.95, VolumeChange<0.001, and SkewnessAngle>90 deg are attention flags here, not universal acceptance thresholds. No automatic tolerance relaxation or geometry repair is performed.");
 
             List<Map<String,Object>> walls=new ArrayList<>(),symmetry=new ArrayList<>();
+            Map<String,String> layerModes=new LinkedHashMap<>();
+            var manager=sim.has(MeshOperationManager.class);
+            for(Region region:regions){
+                List<Boolean> attached=new ArrayList<>();
+                if(manager!=null)for(MeshOperation op:manager.getObjects())
+                    if(op instanceof AutoMeshOperation auto && !Collections.disjoint(region.getPartGroup().getObjects(),op.getInputGeometryObjects().getObjects()))
+                        attached.add(auto.hasPrismMesher() || auto.getMeshersCollection().stream().anyMatch(m->m.getClass().getSimpleName().matches("(?i).*(?:prism|advancinglayer).*")));
+                layerModes.put(region.getObjectKeyAsString(),prismApplicability(attached));
+            }
+            out.put("region_prism_applicability",layerModes);
             FieldFunction position=null;
             try {position=sim.getFieldFunctionManager().getFunction("Position").getFunctionInCoordinateSystem(sim.getCoordinateSystemManager().getLabCoordinateSystem());}
             catch(RuntimeException e){errors.add("读取Lab坐标系Position场函数失败："+e);}
             int emptySymmetry=0;
             for(Region region:regions)for(Boundary boundary:region.getBoundaryManager().getBoundaries()) {
                 boolean nonempty=!boundary.getPartSurfaceGroup().getObjects().isEmpty();
-                if(boundary.getBoundaryType() instanceof WallBoundary && nonempty) {
+                if(boundary.getBoundaryType() instanceof WallBoundary && nonempty && !"no_prism_mesher".equals(layerModes.get(region.getObjectKeyAsString()))) {
+                    var fvRegion=mesh.getFvRegionManager().getFvRegion(region);
+                    var fv=fvRegion==null?null:fvRegion.getFvBoundaries().getFvBoundary(boundary);
+                    if(fv!=null && fv.getFaceCount()==0)continue;
                     Map<String,Object> wall=identity(boundary);
                     Map<String,Object> range=fieldRange(sim,mesh,List.of(boundary),"FirstPrismLayerHeight",errors);
                     wall.put("first_prism_layer_height_m",range);
                     wall.put("interpretation","Actual STAR FirstPrismLayerHeight mesh field on this boundary. It is not solved wall y+, and does not by itself prove the requested first-layer setting is met everywhere. Zero may indicate absent/truncated prism layers or unavailable local prism data; inspect the mesh.");
                     if(!available(range))warnings.add("壁面“"+boundary.getQualifiedName()+"”的首层网格高度未取得有效范围。");
-                    else if(value(range,"min")<=0)warnings.add("壁面“"+boundary.getQualifiedName()+"”的 FirstPrismLayerHeight 含零或负值；需核验局部棱柱层，不能据此声称整面近壁网格满足要求。");
+                    else try {
+                        var coverage=prismCoverage(sim,mesh,boundary,range);
+                        wall.put("first_prism_coverage",coverage);
+                        long bad=((Number)coverage.get("nonpositive_faces")).longValue();
+                        if(bad>0)warnings.add(boundary.getQualifiedName()+" 有 "+bad+" / "+coverage.get("wall_faces")+" 个壁面中心首层高度非正（"+String.format(Locale.ROOT,"%.3f",coverage.get("nonpositive_percent"))+"%），位置见首层覆盖记录。");
+                    } catch(IOException|RuntimeException problem){
+                        errors.add("无法核对壁面 "+boundary.getQualifiedName()+" 的首层覆盖："+problem.getMessage());
+                    }
                     walls.add(wall);
                 }
                 if(boundary.getBoundaryType() instanceof SymmetryBoundary) {
@@ -141,6 +171,93 @@ public final class MeshQualitySnapshot {
             try {sim.getServer().getClientNotifyHandler().processCommandQueue(true);}
             finally {connection.setMacroPlaying(previous);}
         }
+    }
+
+    static String prismApplicability(Collection<Boolean> attached){
+        if(attached.isEmpty())return "unknown";
+        return attached.contains(true)?"configured":"no_prism_mesher";
+    }
+    static String requestedMetricGap(String goal,Map<?,?> snapshot){
+        boolean general=false;List<String> selected=new ArrayList<>();
+        Map<String,String> names=Map.of("CellQuality","CellQuality|单元质量","FaceValidity","FaceValidity|面有效性",
+            "VolumeChange","VolumeChange|相邻单元体积比","SkewnessAngle","SkewnessAngle|偏斜角","Volume","单元体积|cell volume");
+        for(String clause:goal.split("[，。；;!?！？\\n]")){
+            if(clause.matches("(?is).*(?:不需要|无需|不用|不要|不必|不|do not|don't|skip).{0,8}(?:检查|核验|验证|报告|输出|check|report|verify).*"))continue;
+            boolean inspection=clause.matches("(?is).*(?:检查|核查|核验|查看|验证|给出|输出|报告|汇报|读取|读回|范围|极值|最大值|最小值|check|show|inspect|report|verify|range|extrema).*");
+            if(!inspection)continue;
+            if(clause.matches("(?is).*(?:网格质量|网格指标|mesh quality|mesh metrics).*"))general=true;
+            for(var key:names.entrySet())if(clause.matches("(?is).*(?:"+key.getValue()+").*"))selected.add(key.getKey());
+            if(clause.matches("(?is).*(?:首层(?:网格)?高度|棱柱.{0,6}覆盖|FirstPrismLayerHeight|prism coverage).*"))selected.add("FirstPrismLayerHeight");
+        }
+        if(!general&&selected.isEmpty())return "";
+        Map<?,?> ranges=snapshot.get("quality_ranges") instanceof Map<?,?> m?m:Map.of();
+        if(general&&selected.isEmpty())selected.addAll(List.of("Volume","CellQuality","FaceValidity","VolumeChange","SkewnessAngle"));
+        var gaps=new ArrayList<String>();
+        for(String field:selected){
+            if(field.equals("FirstPrismLayerHeight")){
+                var applicability=snapshot.get("region_prism_applicability") instanceof Map<?,?> m?m:Map.of();
+                if(!applicability.isEmpty()&&applicability.values().stream().allMatch("no_prism_mesher"::equals)){
+                    gaps.add("当前区域未启用棱柱层，首层高度不适用");continue;
+                }
+                var walls=snapshot.get("wall_prism_height_ranges") instanceof List<?> l?l:List.of();
+                if(walls.isEmpty()||walls.stream().anyMatch(w->!(w instanceof Map<?,?> x)||!(x.get("first_prism_coverage") instanceof Map)))
+                    gaps.add("未取得全部实际壁面的首层覆盖读数");
+            }else if(!(ranges.get(field) instanceof Map<?,?> r)||!available(r)){
+                String label=switch(field){case "CellQuality"->"单元质量";case "FaceValidity"->"面有效性";case "VolumeChange"->"相邻单元体积比";case "SkewnessAngle"->"偏斜角";default->"单元体积";};
+                gaps.add(label+"范围不可用");
+            }
+        }
+        return String.join("、",gaps.stream().distinct().toList());
+    }
+
+    private static Map<String,Object> prismCoverage(Simulation sim,FvRepresentation mesh,Boundary wall,
+            Map<String,Object> range) throws IOException {
+        var fv=mesh.getFvRegionManager().getFvRegion(wall.getRegion()).getFvBoundaries().getFvBoundary(wall);
+        long count=fv==null?0:fv.getFaceCount();
+        if(count<1)throw new IOException("没有可读的体网格边界面");
+        Map<String,Object> result=new LinkedHashMap<>();
+        long bad=0;
+        if(value(range,"min")<=0 && value(range,"max")>0){
+            Path path=Files.createTempFile("gostar-prism-coverage-",".csv");
+            try{
+                XyzInternalTable table=sim.getTableManager().createTable(XyzInternalTable.class);
+                try{
+                    table.setRepresentation(mesh);table.setExtractVertexData(false);
+                    table.setCoordinateSystem(sim.getCoordinateSystemManager().getLabCoordinateSystem());
+                    table.getParts().setObjects(wall);
+                    table.setFieldFunctions(List.of(sim.getFieldFunctionManager().getFunction("FirstPrismLayerHeight")));
+                    table.extract();table.export(path.toString());
+                }finally{sim.getTableManager().removeObjects(table);}
+                long rows=0; double[] lo={Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY};
+                double[] hi={Double.NEGATIVE_INFINITY,Double.NEGATIVE_INFINITY,Double.NEGATIVE_INFINITY};
+                try(var reader=Files.newBufferedReader(path)){
+                    String header=reader.readLine();
+                    if(header==null || !header.endsWith("\"X (m)\",\"Y (m)\",\"Z (m)\""))
+                        throw new IOException("STAR 未返回 Lab 米制面中心坐标");
+                    for(String line;(line=reader.readLine())!=null;){
+                        var v=line.split(",",-1);
+                        if(v.length!=4)throw new IOException("首层采样列数不符");
+                        double h=Double.parseDouble(v[0]);rows++;
+                        if(!Double.isFinite(h)||Math.abs(h)>=1e100)throw new IOException("首层高度存在缺失样本");
+                        if(h>0)continue;
+                        bad++;
+                        for(int k=0;k<3;k++){double x=Double.parseDouble(v[k+1]);
+                            if(!Double.isFinite(x)||Math.abs(x)>=1e100)throw new IOException("异常首层的位置无效");
+                            lo[k]=Math.min(lo[k],x);hi[k]=Math.max(hi[k],x);}
+                    }
+                }
+                if(rows!=count || bad==0 || bad==count)throw new IOException("逐面采样与原生边界面数或极值不一致");
+                result.put("nonpositive_min_lab_m",List.of(lo[0],lo[1],lo[2]));
+                result.put("nonpositive_max_lab_m",List.of(hi[0],hi[1],hi[2]));
+                result.put("method","native face-centre samples");
+            }finally{Files.deleteIfExists(path);}
+        }else{
+            bad=value(range,"max")<=0?count:0;
+            result.put("method","native face count and unsmoothed boundary extrema");
+        }
+        result.put("wall_faces",count);result.put("positive_faces",count-bad);
+        result.put("nonpositive_faces",bad);result.put("nonpositive_percent",100.*bad/count);
+        return result;
     }
 
     static String validatePlane(String axis,Double plane) {

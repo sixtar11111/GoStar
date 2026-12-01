@@ -122,7 +122,7 @@ final class CommonActions060 {
             ScalarDisplayer displayer=(ScalarDisplayer)target;
             if(action.containsKey("field_id")){ClientServerObject field=reference(action.get("field_id"));require(field instanceof FieldFunction&&((FieldFunction)field).getTypeAsEnum()==FieldFunctionTypeOption.Type.SCALAR,"field_id须为当前SIM标量场函数；矢量请先选择其标量分量/模");}
             if(action.containsKey("representation_id"))require(reference(action.get("representation_id")) instanceof Representation,"representation_id不是当前SIM表示");
-            if(action.containsKey("selection_ids")){require(displayer.getInputParts().getQuery()==null,"显示器由动态查询选择，不能隐式改为静态选择");for(ClientServerObject object:selection(action,"selection_ids"))require(object instanceof Region||object instanceof Boundary||object instanceof Part||object instanceof GeometryPart||object instanceof PartSurface,"标量显示选择仅支持区域、边界、派生部件、几何部件或表面");}
+            if(action.containsKey("selection_ids")){require(displayer.getInputParts().getQuery()==null,"显示器由动态查询选择，不能隐式改为静态选择");ExtendedActions.displayInputs(selection(action,"selection_ids"));}
             if(action.containsKey("range_si")){range(action.get("range_si"));require(!action.containsKey("automatic_range")||Boolean.FALSE.equals(action.get("automatic_range")),"range_si与automatic_range=true冲突");}
             for(String key:List.of("automatic_range","show_mesh"))if(action.containsKey(key))require(action.get(key) instanceof Boolean,key+"须布尔值");
             break;}
@@ -173,7 +173,9 @@ final class CommonActions060 {
             boolean fieldChanged=action.containsKey("field_id")&&!Objects.equals(quantity.getFieldFunction(),reference(action.get("field_id")));
             if(fieldChanged)quantity.setFieldFunction((FieldFunction)reference(action.get("field_id")));
             if(action.containsKey("representation_id"))displayer.setRepresentation((Representation)reference(action.get("representation_id")));
-            if(action.containsKey("selection_ids"))displayer.getInputParts().setObjects(named(selection(action,"selection_ids")));
+            List<ClientServerObject> displayInputs=action.containsKey("selection_ids")
+                ? ExtendedActions.displayInputs(selection(action,"selection_ids")) : null;
+            if(displayInputs!=null)displayer.getInputParts().setObjects(named(displayInputs));
             if(action.containsKey("show_mesh"))displayer.setDisplayMeshBoolean((Boolean)action.get("show_mesh"));
             flush();
             if(fieldChanged&&previousDisplayUnits!=null&&quantity.getUnits()!=null&&previousDisplayUnits.compatible(quantity.getUnits())&&!previousDisplayUnits.equals(quantity.getUnits()))quantity.setUnits(previousDisplayUnits);
@@ -190,7 +192,7 @@ final class CommonActions060 {
             flush();Map<String,Object> actual=scalarSnapshot(displayer);
             if(action.containsKey("field_id"))require(Objects.equals(actual.get("field_id"),action.get("field_id")),"标量场函数读回不一致");
             if(action.containsKey("representation_id"))require(Objects.equals(actual.get("representation_id"),action.get("representation_id")),"标量表示读回不一致");
-            if(action.containsKey("selection_ids"))require(actual.get("selection_ids").equals(ids(selection(action,"selection_ids"))),"标量选区读回不一致");
+            if(displayInputs!=null)require(actual.get("selection_ids").equals(ids(displayInputs)),"标量选区读回不一致");
             if(action.containsKey("show_mesh"))require(Objects.equals(actual.get("show_mesh"),action.get("show_mesh")),"标量网格线读回不一致");
             if(action.containsKey("range_si")){double[] expected=range(action.get("range_si"));List<?> actualRange=(List<?>)actual.get("range_si");close(((Number)actualRange.get(0)).doubleValue(),expected[0],"range_si.min");close(((Number)actualRange.get(1)).doubleValue(),expected[1],"range_si.max");require(actual.get("auto_range").equals("NONE"),"手动范围未生效");}
             else if(action.containsKey("automatic_range"))require(actual.get("auto_range").equals(Boolean.TRUE.equals(action.get("automatic_range"))?"BOTH":"NONE"),"自动范围读回不一致");

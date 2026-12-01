@@ -70,7 +70,7 @@ final class PhysicsProfiles {
         if(o instanceof Region) {
             PhysicsContinuum c=((Region)o).getPhysicsContinuum();
             if(c!=null)return c;
-            throw new IOException("区域未绑定物理连续体；先创建并明确绑定连续体，再配置物理模型");
+            throw new IOException("当前区域未绑定连续体。下一步用 create_physics_continuum，目标为 simulation_actions，同时在动作顶层给 name、region_ids 和 profile。");
         }
         throw new IOException("物理profile需要已有PhysicsContinuum或Region目标");
     }

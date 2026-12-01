@@ -15,7 +15,7 @@ from xml.sax.saxutils import quoteattr
 ROOT = Path(__file__).resolve().parent.parent
 CODE_NAME = "local.starccm.assistant"
 JAR_NAME = "local-starccm-assistant.jar"
-VERSION = "0.6.3"
+VERSION = "0.6.15"
 DEPENDENCIES = "star.coremodule > 19.4.9, org.openide.windows > 6.79, org.openide.util > 9.10, org.openide.util.lookup > 8.36"
 
 def manifest_bytes(values: dict[str, str]) -> bytes:
@@ -45,6 +45,7 @@ def main() -> None:
     jars = sorted(platform.glob("lib/*.jar")) + sorted(platform.glob("modules/*.jar")) + sorted(platform.glob("modules/ext/*.jar"))
     attributes = {
         "Manifest-Version": "1.0",
+        "Class-Path": "ext/sqlite-jdbc-3.39.3.0.jar",
         "OpenIDE-Module": CODE_NAME,
         "OpenIDE-Module-Name": "GoStar",
         "OpenIDE-Module-Display-Category": "Simcenter STAR-CCM+",
@@ -94,6 +95,7 @@ def main() -> None:
         with zipfile.ZipFile(nbm, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("Info/info.xml", info)
             archive.write(jar, "netbeans/modules/" + JAR_NAME)
+            archive.write(ROOT/"plugin/lib/sqlite-jdbc-3.39.3.0.jar", "netbeans/modules/ext/sqlite-jdbc-3.39.3.0.jar")
             archive.writestr("netbeans/config/Modules/local-starccm-assistant.xml", config)
         import shutil
         branded = output / f"GoStar-{VERSION}.nbm"

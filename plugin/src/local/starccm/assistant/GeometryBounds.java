@@ -28,8 +28,8 @@ final class GeometryBounds {
   finally{Files.deleteIfExists(file);Files.deleteIfExists(dir);}
  }
  static int axis(String name)throws IOException {int n=List.of("x","y","z").indexOf(name.toLowerCase(Locale.ROOT));if(n<0)throw new IOException("坐标轴须为x/y/z");return n;}
- private interface TriangleReader {void accept(double[][] vertices)throws IOException;}
- private static void triangles(Path file,TriangleReader reader)throws IOException {
+ interface TriangleReader {void accept(double[][] vertices)throws IOException;}
+ static void triangles(Path file,TriangleReader reader)throws IOException {
   long size=Files.size(file);if(size>128L*1024*1024||size<15)throw new IOException("三角化文件过大或为空，未取得尺寸");
   byte[] data=Files.readAllBytes(file);long count=size>=84?Integer.toUnsignedLong(ByteBuffer.wrap(data,80,4).order(ByteOrder.LITTLE_ENDIAN).getInt()):-1;
   if(count>=0&&84L+50L*count==size){ByteBuffer b=ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);for(int n=0;n<count;n++){b.position(84+50*n+12);double[][] v=new double[3][3];for(int j=0;j<3;j++)for(int k=0;k<3;k++)v[j][k]=b.getFloat();validate(v);reader.accept(v);}}
@@ -54,19 +54,70 @@ final class GeometryBounds {
   if(samples[0]==0||hi[along]-lo[along]<=tol)throw new IOException("指定平面与三角化几何没有可测量的非零截面跨度；不能使用整体包围盒替代");
   Map<String,Object> out=new LinkedHashMap<>();out.put("plane_axis",List.of("x","y","z").get(normal));out.put("plane_m",plane);out.put("projection_axis",List.of("x","y","z").get(along));out.put("projected_extent_m",hi[along]-lo[along]);out.put("min_m",List.of(lo[0],lo[1],lo[2]));out.put("max_m",List.of(hi[0],hi[1],hi[2]));out.put("coordinate_system","Lab");out.put("unit","m");out.put("tolerance_m",tol);out.put("intersection_triangles",hits[0]);out.put("point_samples",samples[0]);out.put("source","existing surface tessellation / plane intersection; approximate projected section extent, not exact CAD chord or mean aerodynamic chord");return out;
  }
- /** Only for an explicitly declared half model. A unique measured flat cap is evidence;
-  * the positive chord-axis inflow remains a disclosed zero-incidence convention. */
- static Map<String,Object> inferHalfModel(MeshPart part)throws IOException {
-  Path dir=Files.createTempDirectory("star-assistant-half-");Path file=dir.resolve("surface.stl");
-  try{part.exportStlPart(file.toString(),true);Map<String,Object> b=read(file);List<?> lower=(List<?>)b.get("min_m"),upper=(List<?>)b.get("max_m");double scale=0;for(int i=0;i<3;i++)scale=Math.max(scale,((Number)upper.get(i)).doubleValue()-((Number)lower.get(i)).doubleValue());final double tol=Math.max(1e-9,scale*1e-7);List<Map<String,Object>> candidates=new ArrayList<>();
-   for(int normal=0;normal<3;normal++)for(int side=0;side<2;side++){final int k=normal;final double plane=((Number)(side==0?lower:upper).get(k)).doubleValue();if(Math.abs(plane)>10*tol)continue;double[] capLo={Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY},capHi={-Double.MAX_VALUE,-Double.MAX_VALUE,-Double.MAX_VALUE};double[] area={0};int[] faces={0};
-    triangles(file,v->{if(Math.abs(v[0][k]-plane)>tol||Math.abs(v[1][k]-plane)>tol||Math.abs(v[2][k]-plane)>tol)return;double[] a=new double[3],c=new double[3];for(int j=0;j<3;j++){a[j]=v[1][j]-v[0][j];c[j]=v[2][j]-v[0][j];}double nx=a[1]*c[2]-a[2]*c[1],ny=a[2]*c[0]-a[0]*c[2],nz=a[0]*c[1]-a[1]*c[0],ar=.5*Math.sqrt(nx*nx+ny*ny+nz*nz);if(ar<=tol*tol)return;area[0]+=ar;faces[0]++;for(double[] q:v)include(capLo,capHi,q[0],q[1],q[2]);});
-    if(faces[0]<2||area[0]<scale*scale*1e-7)continue;int along=-1;double wide=0,thin=Double.POSITIVE_INFINITY;for(int j=0;j<3;j++)if(j!=k){double span=capHi[j]-capLo[j];if(span>wide){wide=span;along=j;}thin=Math.min(thin,span);}if(along<0||wide<3*Math.max(thin,tol))continue;
-    candidates.add(new LinkedHashMap<>(Map.of("symmetry_axis",List.of("x","y","z").get(k),"symmetry_plane_m",plane,"flow_axis","+"+List.of("x","y","z").get(along),"cap_area_m2",area[0],"cap_triangles",faces[0],"projected_chord_m",wide,"plane_tolerance_m",tol)));
-   }
-   if(candidates.size()!=1)return new LinkedHashMap<>(Map.of("status","ambiguous","candidates",candidates,"reason","Half-model declaration alone is insufficient: require one measured near-origin planar cap with a distinct chord direction. Do not invent a plane or flow."));
-   Map<String,Object> result=candidates.get(0);result.put("status","inferred_from_unique_measured_cap");result.put("basis","User-declared half model; unique triangulated planar cap near Lab origin. Positive chord-axis, zero incidence is an explicit tutorial convention/default, not measured flow or a CAD modification.");return result;
-  }finally{Files.deleteIfExists(file);Files.deleteIfExists(dir);}
+ /** Measure axis-aligned end caps on the actual selected solid. Calling code
+  * decides whether the user requested half-domain physics; geometry alone cannot tell. */
+ static Map<String,Object> inferHalfModel(MeshPart part,String flowAxis)throws IOException {
+  if(!part.isClosed()||!part.isManifold())return Map.of("status","ambiguous","reason","所选几何尚未形成封闭流形实体。");
+  Path file=Files.createTempFile("star-assistant-half-",".stl");
+  try{part.exportStlPart(file.toString(),true);return inferHalfModel(file,flowAxis);}
+  finally{Files.deleteIfExists(file);}
+ }
+
+ private static final class CapExtent {
+  final int axis;
+  final double plane;
+  final double[] lo={Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY};
+  final double[] hi={Double.NEGATIVE_INFINITY,Double.NEGATIVE_INFINITY,Double.NEGATIVE_INFINITY};
+  int triangles;
+  double area;
+  CapExtent(int axis,double plane){this.axis=axis;this.plane=plane;}
+  void includeTriangle(double[][] v,double tolerance)throws IOException {
+   for(double[] point:v)if(Math.abs(point[axis]-plane)>tolerance)return;
+   int a=(axis+1)%3,b=(axis+2)%3;
+   double projectedArea=.5*Math.abs((v[1][a]-v[0][a])*(v[2][b]-v[0][b])-(v[2][a]-v[0][a])*(v[1][b]-v[0][b]));
+   if(projectedArea<=tolerance*tolerance)return;
+   area+=projectedArea;triangles++;
+   for(double[] point:v)include(lo,hi,point[0],point[1],point[2]);
+  }
+  Map<String,Object> evidence(double scale,double tolerance,int knownFlow){
+   if(triangles<2||area<scale*scale*1e-7)return Map.of();
+   int a=(axis+1)%3,b=(axis+2)%3,along=hi[a]-lo[a]>=hi[b]-lo[b]?a:b;
+   double chord=hi[along]-lo[along],thickness=hi[3-axis-along]-lo[3-axis-along];
+   if(chord<3*Math.max(thickness,tolerance)||knownFlow>=0&&knownFlow!=along)return Map.of();
+   return Map.of("symmetry_axis","xyz".substring(axis,axis+1),"symmetry_plane_m",plane,
+     "flow_axis","+"+"xyz".substring(along,along+1),"cap_area_m2",area,"cap_triangles",triangles,
+     "projected_chord_m",chord,"plane_tolerance_m",tolerance);
+  }
+ }
+
+ static Map<String,Object> inferHalfModel(Path file,String flowAxis)throws IOException {
+  var bounds=read(file);List<?> lower=(List<?>)bounds.get("min_m"),upper=(List<?>)bounds.get("max_m");
+  int flow=flowAxis.matches("[+-][xyz]")?axis(flowAxis.substring(1)):-1;
+  double scale=0;List<CapExtent> caps=new ArrayList<>();
+  for(int i=0;i<3;i++){
+   double low=((Number)lower.get(i)).doubleValue(),high=((Number)upper.get(i)).doubleValue();
+   scale=Math.max(scale,high-low);
+   if(i!=flow){caps.add(new CapExtent(i,low));caps.add(new CapExtent(i,high));}
+  }
+  double tolerance=Math.max(1e-9,scale*1e-7);
+  triangles(file,v->{for(var cap:caps)cap.includeTriangle(v,tolerance);});
+  List<Map<String,Object>> candidates=new ArrayList<>();
+  for(var cap:caps){var candidate=cap.evidence(scale,tolerance,flow);if(!candidate.isEmpty())candidates.add(candidate);}
+  candidates.sort(Comparator.comparingDouble((Map<String,Object> c)->((Number)c.get("cap_area_m2")).doubleValue()).reversed());
+  // On tapered wings both the root and tip can be flat. Accept the root only if
+  // opposite caps share an axis and its area and chord both dominate.
+  boolean dominant=false;
+  if(candidates.size()==2){
+   var first=candidates.get(0);var second=candidates.get(1);
+   dominant=first.get("symmetry_axis").equals(second.get("symmetry_axis"))&&first.get("flow_axis").equals(second.get("flow_axis"))
+    &&((Number)first.get("cap_area_m2")).doubleValue()>=3*((Number)second.get("cap_area_m2")).doubleValue()
+    &&((Number)first.get("projected_chord_m")).doubleValue()>=1.5*((Number)second.get("projected_chord_m")).doubleValue();
+  }
+  if(candidates.size()!=1&&!dominant)return Map.of("status","ambiguous","candidates",candidates,"bounds",bounds,
+      "reason","几何未给出唯一可区分的轴对齐根部封口；需要明确对称面或实际对称边界。");
+  var result=new LinkedHashMap<>(candidates.get(0));result.put("bounds",bounds);result.put("status","inferred_from_unique_measured_cap");
+  result.put("basis",dominant?"实测同轴两端封口，根部面积和弦长均显著大于翼尖。":"所选实体的单侧极值平面上仅有一个与弦向一致的翼截面封口。");
+  return result;
  }
  private static void include(double[] lo,double[] hi,double x,double y,double z)throws IOException{double[] v={x,y,z};for(int i=0;i<3;i++){if(!Double.isFinite(v[i]))throw new IOException("STL包含非有限坐标");lo[i]=Math.min(lo[i],v[i]);hi[i]=Math.max(hi[i],v[i]);}}
 }

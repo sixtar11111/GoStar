@@ -73,7 +73,15 @@ public final class ApiDocumentation {
         List<Map<String,Object>> sorted = new ArrayList<>(top); sorted.sort(ORDER);
         List<Map<String,Object>> page = start >= sorted.size() ? List.of()
                 : new ArrayList<>(sorted.subList(start, Math.min(sorted.size(), start + count)));
-        for (Map<String,Object> entry : page) entry.remove("score");
+        for (Map<String,Object> entry : page) {
+            entry.remove("score");
+            if("type".equals(entry.get("kind")))entry.put("find_factory",Map.of("scope","api_route","query",entry.get("className")));
+            if(entry.get("className") instanceof String owner && !owner.isBlank()){
+                String member=String.valueOf(entry.getOrDefault("label",""));
+                int args=member.indexOf('(');
+                entry.put("next",Map.of("scope","api_class","query",owner,"filter",args>=0?member.substring(0,args):""));
+            }
+        }
         result.put("items", page); result.put("totalMatches", matches[0]);
         result.put("hasMore", start + page.size() < matches[0]);
         result.put("nextOffset", start + page.size() < matches[0] && start + count <= MAX_OFFSET ? start + count : null);
@@ -107,6 +115,7 @@ public final class ApiDocumentation {
             return result;
         }
         result.put("runtimeAvailable", true); result.put("runtimeVerified", true);
+        result.put("find_receiver_or_factory",Map.of("scope","api_route","query",runtime.getName()));
         result.put("runtimeClassName", runtime.getName());
         result.put("canonicalName", typeName(runtime)); result.put("runtimeSource", classSource(runtime));
         result.put("kind", runtime.isEnum() ? "enum" : runtime.isInterface() ? "interface" : "class");
@@ -123,6 +132,15 @@ public final class ApiDocumentation {
                 row.put("parameters", parameters); row.put("returnType", typeName(method.getReturnType()));
                 row.put("varArgs", method.isVarArgs());
                 row.put("signature", typeName(method.getReturnType()) + " " + method.getName() + "(" + String.join(",", parameters) + ")");
+                // Documentation inspection also runs without STAR binaries on the classpath.
+                // Preserve reflected overloads there; only executable dispatch needs native types.
+                try {
+                    row.put("invoke_signature",NativeApiBridge.signature(method));
+                    String route=NativeApiBridge.typedRoute(method);
+                    row.put("dispatch",NativeApiBridge.managedFactory(method)?"create_managed_child":
+                        NativeApiBridge.allowRead(method)?"api_read":NativeApiBridge.allowWrite(method,runtime)?"api_bind":"unavailable");
+                    if(route!=null)row.put("rotor_layout_action",Map.of("scope","action_help","query",route));
+                }catch(NoClassDefFoundError noStarRuntime){row.put("dispatch","runtime_required");}
                 row.put("throws", Arrays.stream(method.getExceptionTypes()).map(ApiDocumentation::typeName).toList());
                 members.add(row);
             }
@@ -422,7 +440,7 @@ public final class ApiDocumentation {
         while(split>4){Path candidate=root.resolve(canonical.substring(0,split).replace('.','/')+"/"+canonical.substring(split+1)+".html");if(Files.isRegularFile(candidate))return candidate;split=canonical.lastIndexOf('.',split-1);}
         return direct;
     }
-    private static Class<?> loadClass(String className) throws ClassNotFoundException {
+    static Class<?> loadClass(String className) throws ClassNotFoundException {
         ClassLoader loader=ApiDocumentation.class.getClassLoader();
         try{return Class.forName(className,false,loader);}catch(ClassNotFoundException original){
             String candidate=className;int split=candidate.lastIndexOf('.');

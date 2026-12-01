@@ -10,7 +10,8 @@ import star.resurfacer.ResurfacerAutoMesher;
 
 /** Explicit, individually read-back mesh controls. Recommendations never replace supplied values. */
 final class MeshingProfiles {
-    private static final List<String> DEFAULT_KEYS = List.of("farfield_target_m", "global_min_m", "maximum_cell_m", "surface_growth", "volume_growth", "curvature_points");
+    private static final List<String> DEFAULT_KEYS = List.of("base_size_m", "farfield_target_m", "global_min_m", "maximum_cell_m", "surface_growth", "volume_growth", "curvature_points");
+    static final List<String> QUALITY_KEYS = List.of("min_face_quality","fix_bad_cells","post_optimize","optimization_cycles");
     private static final List<String> PRECISION_KEYS = List.of("chord_tolerance_m", "surface_tolerance_m", "angle_deg");
     static boolean supports(String type) { return "configure_mesh_defaults".equals(type) || "configure_boolean".equals(type); }
 
@@ -22,6 +23,21 @@ final class MeshingProfiles {
     private static double positive(Map<?,?> a, String key) throws IOException {
         double value=number(a,key); if(value<=0)throw new IOException(key+"须大于0"); return value;
     }
+    static double proposedBaseSize(Map<?,?> action,double current)throws IOException {
+        return action.containsKey("base_size_m")?positive(action,"base_size_m"):current;
+    }
+    static Map<String,Object> qualityOptions(AutoMeshOperation op) {
+        Map<String,Object> q=new LinkedHashMap<>();
+        var surface=op.getMeshers().hasMesher(ResurfacerAutoMesher.class);
+        if(surface!=null)q.put("min_face_quality",surface.getMinimumFaceQuality());
+        var poly=op.getMeshers().hasMesher(star.dualmesher.DualAutoMesher.class);
+        if(poly!=null){
+            q.put("fix_bad_cells",poly.getFixBadCells()); q.put("post_optimize",poly.getPostOptimize());
+            var optimizer=op.getDefaultValues().has(PartsCoreMeshOptimizer.class);
+            if(optimizer!=null)q.put("optimization_cycles",optimizer.getOptimizeCycles());
+        }
+        return q;
+    }
     private static boolean dual(AutoMeshOperation op) {
         for (MesherBase mesher:op.getMeshersCollection()) if (mesher instanceof star.dualmesher.DualAutoMesher) return true;
         return false;
@@ -29,25 +45,48 @@ final class MeshingProfiles {
     private static void supportedControl(AutoMeshOperation op,Class<? extends ClientServerObject> type,String key) throws IOException {
         if(op.getDefaultValues().has(type)==null)throw new IOException("当前网格器不支持"+key+"；未修改任何未指定参数");
     }
+    static void validateQuality(Map<?,?> a,boolean resurfacer,boolean poly) throws IOException {
+        if(a.containsKey("min_face_quality")){
+            double q=number(a,"min_face_quality");
+            if(!resurfacer || q<0 || q>.2)throw new IOException("min_face_quality 需要表面重划器，STAR 允许范围为 0 至 0.2。");
+        }
+        if(a.containsKey("fix_bad_cells") || a.containsKey("post_optimize") || a.containsKey("optimization_cycles")){
+            if(!poly)throw new IOException("这些体网格质量选项需要多面体网格器。");
+            for(String flag:List.of("fix_bad_cells","post_optimize"))
+                if(a.containsKey(flag) && !(a.get(flag) instanceof Boolean))throw new IOException(flag+" 需要布尔值。");
+            if(a.containsKey("optimization_cycles")){
+                double n=number(a,"optimization_cycles");
+                if(n!=Math.rint(n) || n<1 || n>Integer.MAX_VALUE)throw new IOException("优化轮数需要正整数。");
+            }
+        }
+    }
     static void validate(Map<?,?> a, ClientServerObject o) throws Exception {
         String type=String.valueOf(a.get("type"));
         if("configure_mesh_defaults".equals(type)) {
             if(!(o instanceof AutoMeshOperation))throw new IOException("网格默认配置需要AutoMeshOperation");
             AutoMeshOperation op=(AutoMeshOperation)o; boolean any=false;
             for(String key:DEFAULT_KEYS)if(a.containsKey(key)) { any=true; positive(a,key); }
+            if(QUALITY_KEYS.stream().anyMatch(a::containsKey)){
+                any=true;
+                validateQuality(a,op.getMeshers().hasMesher(ResurfacerAutoMesher.class)!=null,dual(op));
+            }
             if(!any)throw new IOException("至少指定一个网格默认配置参数");
+            if(a.containsKey("base_size_m"))supportedControl(op,BaseSize.class,"基准尺寸");
             if(a.containsKey("farfield_target_m"))supportedControl(op,PartsTargetSurfaceSize.class,"远场表面目标尺寸");
             if(a.containsKey("global_min_m"))supportedControl(op,PartsMinimumSurfaceSize.class,"全局最小表面尺寸");
             if(a.containsKey("maximum_cell_m"))supportedControl(op,MaximumCellSize.class,"最大体网格尺寸");
             if(a.containsKey("surface_growth")){supportedControl(op,SurfaceGrowthRate.class,"表面增长率");if(number(a,"surface_growth")<1)throw new IOException("表面增长率须不小于1");}
             if(a.containsKey("volume_growth")){if(!dual(op))throw new IOException("volume_growth当前仅支持多面体网格器；不会向其他网格器写入无效参数");supportedControl(op,PartsTetPolyGrowthRate.class,"体网格增长率");if(number(a,"volume_growth")<1)throw new IOException("体网格增长率须不小于1");}
             if(a.containsKey("curvature_points")){if(op.getDefaultValues().has(SurfaceCurvature.class)==null&&Boolean.FALSE.equals(curvatureRefinementEnabled(op)))throw new IOException("曲率细化当前关闭，曲率点数控制不可用；未改变用户开关或任何未指定参数");supportedControl(op,SurfaceCurvature.class,"曲率每圆点数");double v=number(a,"curvature_points");if(v<3||v!=Math.rint(v))throw new IOException("曲率每圆点数须是至少3的整数");}
-            if(a.containsKey("global_min_m")||a.containsKey("farfield_target_m")) {
+            boolean baseChangesActivePair=a.containsKey("base_size_m")
+                && op.getDefaultValues().has(PartsTargetSurfaceSize.class)!=null
+                && op.getDefaultValues().has(PartsMinimumSurfaceSize.class)!=null;
+            if(baseChangesActivePair||a.containsKey("global_min_m")||a.containsKey("farfield_target_m")) {
                 // Compare the proposed active pair, even when the other value is not being changed.
                 // Inactive absolute slots must not substitute for the current percentage setting.
                 supportedControl(op,PartsTargetSurfaceSize.class,"当前表面目标尺寸");
                 supportedControl(op,PartsMinimumSurfaceSize.class,"当前最小表面尺寸");
-                double base=op.getDefaultValues().get(BaseSize.class).getInternalValue();
+                double base=proposedBaseSize(a,op.getDefaultValues().get(BaseSize.class).getInternalValue());
                 double target=a.containsKey("farfield_target_m")?positive(a,"farfield_target_m"):effectiveSize(op.getDefaultValues().get(PartsTargetSurfaceSize.class),base,"当前表面目标尺寸");
                 double min=a.containsKey("global_min_m")?positive(a,"global_min_m"):effectiveSize(op.getDefaultValues().get(PartsMinimumSurfaceSize.class),base,"当前最小表面尺寸");
                 if(min>target)throw new IOException("修改后的最小表面尺寸 "+min+" m 大于目标尺寸 "+target+" m；未指定项按当前有效绝对/相对尺寸核验，不会自动覆盖");
@@ -80,7 +119,13 @@ final class MeshingProfiles {
         String type=String.valueOf(a.get("type"));
         if(type.equals("configure_mesh_defaults")) {
             AutoMeshOperation op=(AutoMeshOperation)o;AutoMeshDefaultValuesManager v=op.getDefaultValues();Units m=(Units)s.getUnitsManager().getObject("m");
-            double base=v.get(BaseSize.class).getInternalValue();
+            BaseSize baseSize=v.get(BaseSize.class);
+            double base=proposedBaseSize(a,baseSize.getInternalValue());
+            if(a.containsKey("base_size_m")){
+                baseSize.setValueAndUnits(base,m);
+                s.getServer().getClientNotifyHandler().processCommandQueue(true);
+                close(baseSize.getInternalValue(),base,"基准尺寸");
+            }
             if(a.containsKey("farfield_target_m"))absolute(s,v.get(PartsTargetSurfaceSize.class),positive(a,"farfield_target_m"),m,"远场表面目标尺寸");
             if(a.containsKey("global_min_m"))absolute(s,v.get(PartsMinimumSurfaceSize.class),positive(a,"global_min_m"),m,"全局最小表面尺寸");
             if(a.containsKey("maximum_cell_m"))absolute(s,v.get(MaximumCellSize.class),positive(a,"maximum_cell_m"),m,"最大体网格尺寸");
@@ -88,8 +133,26 @@ final class MeshingProfiles {
             if(a.containsKey("volume_growth")){for(MesherBase mesher:op.getMeshersCollection())if(mesher instanceof star.dualmesher.DualAutoMesher){star.dualmesher.DualAutoMesher dm=(star.dualmesher.DualAutoMesher)mesher;dm.setEnableGrowthRate(true);s.getServer().getClientNotifyHandler().processCommandQueue(true);if(!dm.getEnableGrowthRate())throw new IOException("多面体体增长率控制未启用");}v.get(PartsTetPolyGrowthRate.class).setGrowthRate(number(a,"volume_growth"));s.getServer().getClientNotifyHandler().processCommandQueue(true);close(v.get(PartsTetPolyGrowthRate.class).getGrowthRate(),number(a,"volume_growth"),"体增长率");}
             if(a.containsKey("curvature_points")){v.get(SurfaceCurvature.class).setNumPointsAroundCircle(number(a,"curvature_points"));s.getServer().getClientNotifyHandler().processCommandQueue(true);close(v.get(SurfaceCurvature.class).getNumPointsAroundCircle(),number(a,"curvature_points"),"曲率每圆点数");}
             s.getServer().getClientNotifyHandler().processCommandQueue(true);
-            close(v.get(BaseSize.class).getInternalValue(),base,"原基础尺寸");
-            out.put("specified_keys",DEFAULT_KEYS.stream().filter(a::containsKey).toList());out.put("actual",describe(op));
+            close(baseSize.getInternalValue(),base,"基准尺寸");
+            if(QUALITY_KEYS.stream().anyMatch(a::containsKey)){
+                var res=op.getMeshers().hasMesher(ResurfacerAutoMesher.class);
+                var poly=op.getMeshers().hasMesher(star.dualmesher.DualAutoMesher.class);
+                if(a.containsKey("min_face_quality"))res.setMinimumFaceQuality(number(a,"min_face_quality"));
+                if(a.containsKey("fix_bad_cells"))poly.setFixBadCells((boolean)a.get("fix_bad_cells"));
+                if(a.containsKey("post_optimize"))poly.setPostOptimize((boolean)a.get("post_optimize"));
+                if(a.containsKey("optimization_cycles")){
+                    s.getServer().getClientNotifyHandler().processCommandQueue(true);
+                    v.get(PartsCoreMeshOptimizer.class).setOptimizeCycles((int)number(a,"optimization_cycles"));
+                }
+                s.getServer().getClientNotifyHandler().processCommandQueue(true);
+                Map<String,Object> actual=qualityOptions(op);
+                for(String key:QUALITY_KEYS)if(a.containsKey(key)){
+                    if(a.get(key) instanceof Number)close(((Number)actual.get(key)).doubleValue(),number(a,key),key);
+                    else if(!a.get(key).equals(actual.get(key)))throw new IOException(key+" 读回不一致。");
+                }
+            }
+            out.put("specified_keys",java.util.stream.Stream.concat(DEFAULT_KEYS.stream(),QUALITY_KEYS.stream()).filter(a::containsKey).toList());
+            out.put("actual",describe(op));
             List<String> notices=new ArrayList<>();
             if(a.containsKey("curvature_points")) {
                 Boolean enabled=curvatureRefinementEnabled(op);
@@ -100,7 +163,7 @@ final class MeshingProfiles {
             }
             out.put("notices",notices);
             out.put("readback_scope","Specified values and directly readable activity flags only; no remeshing or engineering effect has been validated.");
-            out.put("validation","指定默认网格数值已逐项读回；基础尺寸未改，未指定项未写入。数值已保存不等于相关细化已启用或网格已生效；活动状态限制见notices，尚未执行网格或验证工程精度");
+            out.put("validation","指定网格参数已逐项读回。未指定尺寸沿用原有绝对值或基准尺寸百分比。");
         } else {
             SubtractPartsOperation op=(SubtractPartsOperation)o;boolean cad=Boolean.TRUE.equals(a.get("cad_boolean"));op.setPerformCADBoolean(cad);
             s.getServer().getClientNotifyHandler().processCommandQueue(true);
@@ -137,7 +200,7 @@ final class MeshingProfiles {
             enabled=enabled==null?((ResurfacerAutoMesher)mesher).getDoCurvatureRefinement():enabled&&((ResurfacerAutoMesher)mesher).getDoCurvatureRefinement();
         return enabled;
     }
-    private static Map<String,Object> size(PartsRelativeOrAbsoluteSize p,double base)throws IOException {
+    static Map<String,Object> size(PartsRelativeOrAbsoluteSize p,double base)throws IOException {
         return Map.of("mode",p.getRelativeOrAbsoluteOption().getSelected()==RelativeOrAbsoluteOption.ABSOLUTE?"absolute":"relative_percent","absolute_m",p.getAbsoluteSizeValue().getInternalValue(),"relative_percent",p.getRelativeSizeScalar().getInternalValue(),"effective_m",effectiveSize(p,base,"网格尺寸"));
     }
     static Map<String,Object> describe(ClientServerObject o) {
@@ -155,7 +218,7 @@ final class MeshingProfiles {
             try {if(dual(op)&&v.has(PartsTetPolyGrowthRate.class)!=null)d.put("volume_growth",v.get(PartsTetPolyGrowthRate.class).getGrowthRate());}catch(Exception e){d.put("volume_growth_read_error",e.getMessage());}
             try {if(v.has(SurfaceCurvature.class)!=null)d.put("curvature_points",v.get(SurfaceCurvature.class).getNumPointsAroundCircle());}catch(Exception e){d.put("curvature_read_error",e.getMessage());}
             try {Boolean enabled=curvatureRefinementEnabled(op);if(enabled!=null)d.put("curvature_refinement_enabled",enabled);else d.put("curvature_refinement_status","not_exposed_by_surface_remesher");}catch(Exception e){d.put("curvature_refinement_read_error",e.getMessage());}
-            result.put("mesh_defaults",d);
+            d.putAll(qualityOptions(op));result.put("mesh_defaults",d);
         } else if(o instanceof SubtractPartsOperation) {
             SubtractPartsOperation op=(SubtractPartsOperation)o;result.put("cad_boolean",op.getPerformCADBoolean());
             if(op.getPerformCADBoolean())try {
