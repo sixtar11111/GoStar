@@ -60,4 +60,12 @@ In the STAR 2406 GUI test with `deepseek-v4.1-flash`, the reply grew from 19 to 
 | Four-propeller fixed-wing aircraft | Changed the c1 rotating region to 1,650 rpm and read back 1,800 rpm on each of the other three rotors. Created a Lab +X force report integrating pressure and shear on the w1 blade wall. [Test record](docs/PLUGIN_TEST_GUIDE.zh-CN.md) |
 | Cessna 172P nose propeller | Wrapped the STL and computed an axial force of −47.5815 N along Lab +X at 1,000 rpm in a 20 m/s axial inflow. |
 
-![Half-wing mesh at the same trailing-edge section before and after local refinement](docs/figures/half-wing-mesh-section.png)
+### Case gallery
+
+| LA-8 aircraft geometry | LA-8 surface mesh at the wing root |
+|---|---|
+| ![LA-8 aircraft geometry](docs/figures/la8-aircraft-shape.png) | ![LA-8 surface mesh at the wing root](docs/figures/la8-aircraft-mesh.png) |
+
+**Cessna 172P nose propeller residual history — 1,000 rpm, 20 m/s axial inflow**
+
+![Cessna 172P nose propeller residual history — 1,000 rpm, 20 m/s axial inflow](docs/figures/cessna-residual-history.png)

@@ -37,7 +37,7 @@ def main():
         folder=Path(temp)/f'GoStar-{VERSION}'
         (folder/'plugin').mkdir(parents=True)
         (folder/'plugin'/nbm_name).write_bytes(nbm_bytes)
-        for rel in ('README.md','README.zh-CN.md','RELEASE_NOTES.md','docs/INSTALL.md','docs/figures/chat-0615-reopened.png','docs/REPORTS.md','docs/VALIDATION_061.md','docs/VALIDATION_062.md','docs/VALIDATION_063.md','docs/VALIDATION_064.md','docs/VALIDATION_065.md','docs/VALIDATION_066.md','docs/VALIDATION_067.md','docs/VALIDATION_068.md','docs/VALIDATION_0611.md','docs/VALIDATION_0612.md','docs/VALIDATION_0614.md','docs/PLUGIN_TEST_GUIDE.zh-CN.md','docs/GoStar-0.6.15-User-Guide.zh-CN.pdf','docs/SECURITY_REVIEW_062.md'):
+        for rel in ('README.md','README.zh-CN.md','RELEASE_NOTES.md','docs/INSTALL.md','docs/figures/chat-0615-reopened.png','docs/figures/la8-aircraft-shape.png','docs/figures/la8-aircraft-mesh.png','docs/figures/cessna-residual-history.png','docs/REPORTS.md','docs/VALIDATION_061.md','docs/VALIDATION_062.md','docs/VALIDATION_063.md','docs/VALIDATION_064.md','docs/VALIDATION_065.md','docs/VALIDATION_066.md','docs/VALIDATION_067.md','docs/VALIDATION_068.md','docs/VALIDATION_0611.md','docs/VALIDATION_0612.md','docs/VALIDATION_0614.md','docs/PLUGIN_TEST_GUIDE.zh-CN.md','docs/GoStar-0.6.15-User-Guide.zh-CN.pdf','docs/SECURITY_REVIEW_062.md'):
             put(ROOT/rel,folder/rel)
         for name in ('00-gostar-panel.png', '01-airfoil-cp.png', '02-crm-wall.png', '03-la8-pressure.png', '04-pptc-blades.png', '05-rotor-centres.png', '06-flying-wing.png', '07-stl-spinner.png','half-wing-skew.png','half-wing-mesh-section.png'):
             put(ROOT/'docs/figures'/name,folder/'docs/figures'/name)

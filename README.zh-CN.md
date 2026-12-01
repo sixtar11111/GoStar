@@ -60,4 +60,12 @@
 | 四桨固定翼飞机 | 将 c1 旋转区调至 1,650 rpm，逐区读回其余三桨均为 1,800 rpm。随后为 w1 的桨叶壁面创建沿 Lab +X 的力报告，计入压力和剪切。[测试记录](docs/PLUGIN_TEST_GUIDE.zh-CN.md) |
 | Cessna 172P 机头桨 | STL 封口包覆后，在桨速 1,000 rpm、轴向来流 20 m/s 下计算，沿 Lab +X 的轴向力为 −47.5815 N。 |
 
-![半机翼同一后缘截面在局部网格改善前后的对比](docs/figures/half-wing-mesh-section.png)
+### 算例图集
+
+| LA-8 全机外形 | LA-8 翼根局部表面网格 |
+|---|---|
+| ![LA-8 全机外形](docs/figures/la8-aircraft-shape.png) | ![LA-8 翼根局部表面网格](docs/figures/la8-aircraft-mesh.png) |
+
+**Cessna 172P 机头桨残差曲线（1,000 rpm，轴向来流 20 m/s）**
+
+![Cessna 172P 机头桨残差曲线（1,000 rpm，轴向来流 20 m/s）](docs/figures/cessna-residual-history.png)
